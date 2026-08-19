@@ -1,34 +1,17 @@
-# 📓 `notebooks/` — Jupyter Notebooks (Experiments & Exploration)
+# `notebooks/`
 
-These notebooks were used during research and development. They are great for
-understanding how different parts of the system were built.
+| Notebook | Contents |
+|---|---|
+| `gnn_encoder_improved.ipynb` | Trains the HGT encoder that produced the committed 256-D embeddings: 1024-D input features, 3 HGTConv layers, 4 heads, 87 epochs (configured 400, early-stopped) |
+| `../creating_embed.ipynb` | Earlier exploration; encodes node text with `mxbai-embed-large-v1` into 1024-D vectors and writes them into Neo4j |
 
----
-
-## Notebooks
-
-| Notebook | What It Explores |
-|----------|-----------------|
-| `creating_embed.ipynb` | How we create embeddings from the knowledge graph |
-| `gnn_encoder.ipynb` | Experiments with training the Graph Neural Network |
-| `web_crawler.ipynb` | How the original PyTorch docs were scraped to build nodes/edges |
-
----
-
-## How to Open a Notebook
+Earlier revisions of this file listed `gnn_encoder.ipynb` and `web_crawler.ipynb`.
+Neither is committed.
 
 ```bash
-# Install Jupyter if needed
-pip install jupyter
-
-# Launch
-jupyter notebook notebooks/
+pip install jupyter && jupyter notebook notebooks/
 ```
 
-> **Note**: These notebooks are exploratory. The production code lives in `src/`.
-
-
----
-### 💡 Architectural Note: Decoupled GNN & Pipeline
-Please note that the **GNN Coder (Retriever)** and the **Integration Pipeline** are strictly decoupled. 
-Any changes, experiments, or updates made to the GNN Coder (such as changing embedding dimensions, training algorithms, or node attributes) will **not** break the core pipeline. The pipeline simply consumes the resulting `research_gnn_embeddings.json` artifact, guaranteeing the system remains perfectly intact and modular.
+The notebooks are exploratory. Production code is in `src/`; nothing in `src/`
+imports from them, and no notebook needs to run to use the system — the
+embeddings they produced are committed under `outputs/`.

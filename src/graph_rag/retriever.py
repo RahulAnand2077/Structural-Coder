@@ -28,6 +28,29 @@ class GraphRAGRetriever:
         "example", "simple", "basic", "custom", "specific", "apply", "add",
     }
 
+    # Lexical evidence is weighted by WHERE the match occurs: a hit in a node's
+    # symbol name versus a hit in its documentation URL.
+    #
+    # Downweighting URL evidence looks obviously right -- it raises the callable
+    # share of the prompt from 42% to 74% -- but it costs more than it buys.
+    # Sweeping W_URL_HIT over the 45 core benchmark queries:
+    #
+    #   W_URL   recall@5  recall@20    MRR   nDCG@10   callable
+    #     0.5      0.122      0.196  0.153     0.255      0.747
+    #     1.0      0.144      0.296  0.186     0.290      0.724
+    #     1.5      0.222      0.285  0.210     0.355      0.596
+    #     2.0      0.278      0.385  0.264     0.421      0.418   <- default
+    #     2.5      0.289      0.396  0.274     0.446      0.200
+    #     3.0      0.278      0.396  0.272     0.440      0.173
+    #
+    # Retrieval quality is flat above 2.0 while callable share falls steeply, so
+    # 2.0 sits at the knee. The reason URL evidence matters so much is that the
+    # corpus holds only 677 callable API nodes; most expected symbols are
+    # reachable only through their documentation pages. Reproduce with
+    # `python benchmark/sweep_url_weight.py`.
+    W_NAME_HIT = 2.0
+    W_URL_HIT = 2.0
+
     def __init__(
         self,
         graph: CsvGraph,
@@ -141,8 +164,7 @@ class GraphRAGRetriever:
             if nid not in self.graph.nodes:
                 continue
             node = self.graph.nodes[nid]
-            searchable = self._searchable_text(node)
-            lexical = sum(1.0 for t in query_tokens if t in searchable) if query_tokens else 0.0
+            lexical = self._lexical_score(query_tokens, node)
             degree = float(len(self.graph.adj.get(nid, [])) + len(self.graph.rev_adj.get(nid, [])))
 
             # GNN score (may be 0 for nodes not in the embedding index)
@@ -151,7 +173,7 @@ class GraphRAGRetriever:
                 gnn_val = float(gnn_scores[self.id_to_index[nid]])
 
             # Topological Score bounds topological neighborhood clusters efficiently
-            score = 1.0 * gnn_val + 2.0 * lexical + 0.05 * min(20.0, degree)
+            score = 1.0 * gnn_val + lexical + 0.05 * min(20.0, degree)
             # Strongly prefer callable APIs (Class/Function/Method) over doc endpoints
             lbl = (node.label or "").lower()
             if lbl in ("api_class", "api_function", "api_method"):
@@ -175,14 +197,13 @@ class GraphRAGRetriever:
             return []
         scored: list[tuple[float, int]] = []
         for nid, node in self.graph.nodes.items():
-            searchable = self._searchable_text(node)
-            hits = sum(1.0 for t in query_tokens if t in searchable)
+            hits = self._lexical_score(query_tokens, node)
             if hits == 0:
                 continue
             degree = float(len(self.graph.adj.get(nid, [])) + len(self.graph.rev_adj.get(nid, [])))
             name_bonus = 0.5 if node.name.strip() else 0.0
             api_bonus = 0.5 if self._is_api_like(node.label) else 0.0
-            score = 2.0 * hits + 0.04 * min(25.0, degree) + name_bonus + api_bonus
+            score = hits + 0.04 * min(25.0, degree) + name_bonus + api_bonus
             scored.append((score, nid))
 
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -199,9 +220,37 @@ class GraphRAGRetriever:
         }
 
     @staticmethod
-    def _searchable_text(node: Node) -> str:
-        """Combine all node fields into a lowercase, normalized search string."""
-        return f"{node.label} {node.name} {node.url}".lower().replace('.', ' ').replace('_', ' ').replace('/', ' ')
+    def _normalise(text: str) -> str:
+        return text.lower().replace('.', ' ').replace('_', ' ').replace('/', ' ')
+
+    @classmethod
+    def _name_text(cls, node: Node) -> str:
+        """Symbol-bearing fields only: the strong lexical channel."""
+        return cls._normalise(f"{node.label} {node.name}")
+
+    @classmethod
+    def _url_text(cls, node: Node) -> str:
+        """Documentation URL: the weak lexical channel."""
+        return cls._normalise(node.url)
+
+    @classmethod
+    def _searchable_text(cls, node: Node) -> str:
+        """All fields combined. Retained for callers that want a single string."""
+        return cls._normalise(f"{node.label} {node.name} {node.url}")
+
+    @classmethod
+    def _lexical_score(cls, query_tokens: set[str], node: Node) -> float:
+        """Weighted token overlap, counting name hits above URL hits."""
+        if not query_tokens:
+            return 0.0
+        name_text, url_text = cls._name_text(node), cls._url_text(node)
+        score = 0.0
+        for t in query_tokens:
+            if t in name_text:
+                score += cls.W_NAME_HIT
+            elif t in url_text:          # URL only counts when the name misses
+                score += cls.W_URL_HIT
+        return score
 
     @staticmethod
     def _name_from_url(url: str) -> str:

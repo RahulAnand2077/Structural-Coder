@@ -30,11 +30,13 @@ Think of it like Wikipedia, but for PyTorch code:
 
 ### Edge Columns (`edges.csv`)
 
+The third column header is `Type`, not `Relation`.
+
 | Column | Example | Meaning |
 |--------|---------|---------|
 | `Source` | 1042 | ID of the starting node |
 | `Target` | 1055 | ID of the ending node |
-| `Relation` | `CALLS` | How they're connected |
+| `Type` | `CALLS` | How they're connected |
 
 ---
 
@@ -50,7 +52,3 @@ Think of it like Wikipedia, but for PyTorch code:
 | `CALLS` | 48 | One function calls another |
 
 
----
-### 💡 Architectural Note: Decoupled GNN & Pipeline
-Please note that the **GNN Coder (Retriever)** and the **Integration Pipeline** are strictly decoupled. 
-Any changes, experiments, or updates made to the GNN Coder (such as changing embedding dimensions, training algorithms, or node attributes) will **not** break the core pipeline. The pipeline simply consumes the resulting `research_gnn_embeddings.json` artifact, guaranteeing the system remains perfectly intact and modular.

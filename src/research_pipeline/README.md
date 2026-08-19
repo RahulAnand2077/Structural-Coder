@@ -1,47 +1,34 @@
-# 🧪 `src/research_pipeline/` — The Research Manager
+# `src/research_pipeline/`
 
-This module is the **experiment controller**. It strings together all the steps
-from data loading to code generation to benchmarking.
+`CsvFirstResearchPipeline` orchestrates the workflow.
 
----
+| Step | What it does |
+|---|---|
+| 1 | Load `nodes.csv` and `edges.csv` |
+| 2 | Report graph structure (counts, relation histogram) |
+| 3 | Load the embedding cache, or train if it is absent |
+| 4 | Retrieve, prompt Ollama, return the answer |
+| 5 | Ablation: GNN retrieval versus lexical retrieval |
 
-## Files in This Folder
+Step 3 loads `outputs/gnn_embeddings.jsonl` in about two seconds and reports
+`status: loaded_from_cache`. It also patches unqualified CSV names with the
+fully-qualified `display_name` from the cache, enriching 1,802 nodes.
 
-| File | What It Does (Plain English) |
-|------|------------------------------|
-| `pipeline.py` | Main class `CsvFirstResearchPipeline` — orchestrates all steps |
-
----
-
-## 🔬 The 5 Steps It Runs
+## Scoring
 
 ```
-Step 1: Data Scrape        → Load nodes.csv and edges.csv
-Step 2: Graph Construction → Analyse graph structure (counts, relations)
-Step 3: GNN Training       → Train Graph Neural Network, save embeddings
-Step 4: Ollama Integration → Generate answer using Graph-RAG + LLM (optional)
-Step 5: Ablation Study     → Compare GNN retrieval vs Lexical retrieval
+retrieval  query keywords covered by the retrieved node text
+grounding  fraction of query-relevant API_* symbols appearing in the answer
+validity   passed checks / total, over C0-C3 and C5 (a skip counts 0.5)
+
+final    = 0.4 * retrieval + 0.6 * (0.5 * grounding + 0.5 * validity)
+final_gen =                         0.5 * grounding + 0.5 * validity
 ```
 
----
+`final_gen` is the like-for-like comparison. A system with no retriever scores
+`retrieval = 0` by construction, so `final` is not comparable across systems that
+differ in whether they retrieve at all.
 
-## 🧪 Ablation Study
-
-An **ablation study** is a science experiment where you test each part alone to see
-how much it contributes.
-
-Here we compare:
-- **GNN Retriever** — uses learned embeddings (our full system)
-- **Lexical Retriever** — uses keyword matching only (simpler baseline)
-
-Metrics collected per query:
-- **Retrieval Score** — how well the retrieved nodes match the query tokens
-- **Grounding Score** — how many retrieved symbols actually appear in the generated code
-- **Validity Score** — how many (C0–C5) code checks pass
-- **Final Score** = `0.4 × retrieval + 0.6 × (0.5 × grounding + 0.5 × validity)`
-
-
----
-### 💡 Architectural Note: Decoupled GNN & Pipeline
-Please note that the **GNN Coder (Retriever)** and the **Integration Pipeline** are strictly decoupled. 
-Any changes, experiments, or updates made to the GNN Coder (such as changing embedding dimensions, training algorithms, or node attributes) will **not** break the core pipeline. The pipeline simply consumes the resulting `research_gnn_embeddings.json` artifact, guaranteeing the system remains perfectly intact and modular.
+For the full evaluation — three systems, standard retrieval metrics, execution
+accuracy and significance testing — use `benchmark/evaluate.py` rather than
+`step5_ablation_study`.

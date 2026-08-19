@@ -1,64 +1,55 @@
-# 🏆 `benchmark/` — Proof That Our System Wins
+# `benchmark/`
 
-This folder contains everything needed to **compare our system against AI chatbots**
-like llama3.1:8b, codellama, etc. that you can download and run locally.
+| File | Role |
+|---|---|
+| `evaluate.py` | Main harness: three systems, one grader, retrieval + generation metrics, significance testing |
+| `metrics.py` | Recall@k, MRR, nDCG@k, compilation/execution success, bootstrap and Wilcoxon |
+| `make_tables.py` | Renders the manuscript's LaTeX tables and macros from a run |
+| `sweep_url_weight.py` | Ablation over the weight given to documentation-URL matches |
+| `run_comparison.py` | Older two-system comparison, retained for reference |
+| `interactive_comparison.py` | Type a query, see both answers side by side |
+| `queries/queries_50.json` | 50 PyTorch 2.x prompts |
+| `queries/ground_truth.json` | Expected API symbols per query, scoped core / external / no_single_api |
 
----
-
-## Files
-
-| File/Folder | What It Does |
-|-------------|-------------|
-| `run_comparison.py` | Main script — runs both systems on the same questions |
-| `queries/queries.json` | 10 real PyTorch coding challenge questions |
-| `outputs/comparison.json` | All raw results as numbers (JSON format) |
-| `outputs/comparison_report.md` | Human-readable results table |
-
----
-
-## 🧮 How the Scoring Works
-
-Each answer is graded on three things:
-
-| Metric | Meaning | Max Score |
-|--------|---------|-----------|
-| **Retrieval** | Did we find relevant PyTorch APIs? | 1.0 |
-| **Grounding** | Did the answer actually USE those APIs? | 1.0 |
-| **Validity** | Does the code pass all 6 safety checks? | 1.0 |
-| **Final** | `0.4×retrieval + 0.6×(0.5×grounding + 0.5×validity)` | 1.0 |
-
-> **Important**: For the standalone LLM (llama3.1:8b), retrieval = 0 because it cannot
-> search any graph. It only knows what was in its training data.
-
----
-
-## ▶️ How to Run the Benchmark
+## Running
 
 ```bash
-# 1. Make sure Ollama is running
-ollama serve
-
-# 2. Test against llama3.1:8b (already downloaded)
-python benchmark/run_comparison.py --models llama3.1:8b
-
-# 3. Test multiple models (if you download more)
-ollama pull codellama
-python benchmark/run_comparison.py --models llama3.1:8b,codellama
+python benchmark/evaluate.py --no-llm                  # retrieval only, no Ollama
+python benchmark/evaluate.py --samples 3               # full run
+python benchmark/evaluate.py --samples 3 --allow-exec  # adds execution accuracy
 ```
 
----
+`--allow-exec` executes model-generated code in a subprocess. It is opt-in for
+that reason.
 
-## 📊 Our Results (Real Live Benchmark)
+## Recorded results — 50 queries, `llama3.1:8b`, one sample per query
 
-| System | Score |
-|--------|-------|
-| 🏆 Structural-Coder (Ours) | **0.75** |
-| llama3.1:8b (Standalone) | 0.24 |
+Retrieval, over the 45 core-scope queries:
 
-**We won all 10 / 10 queries.**
+| Metric | lexical_rag | graph_rag |
+|---|---:|---:|
+| Recall@5 | 0.078 | **0.278** |
+| Recall@20 | 0.100 | **0.385** |
+| MRR | 0.106 | **0.264** |
+| nDCG@10 | 0.268 | **0.421** |
 
+Significant under both a paired bootstrap and a Wilcoxon signed-rank test.
 
----
-### 💡 Architectural Note: Decoupled GNN & Pipeline
-Please note that the **GNN Coder (Retriever)** and the **Integration Pipeline** are strictly decoupled. 
-Any changes, experiments, or updates made to the GNN Coder (such as changing embedding dimensions, training algorithms, or node attributes) will **not** break the core pipeline. The pipeline simply consumes the resulting `research_gnn_embeddings.json` artifact, guaranteeing the system remains perfectly intact and modular.
+Generation, over all 50:
+
+| Metric | standalone | lexical_rag | graph_rag |
+|---|---:|---:|---:|
+| Grounding | 0.261 | 0.256 | **0.313** |
+| Validity | 0.888 | 0.908 | 0.908 |
+| Compilation | 0.640 | 0.680 | **0.740** |
+| Execution | 0.180 | **0.260** | 0.240 |
+| S_gen | 0.575 | 0.582 | **0.611** |
+
+Graph-RAG beats the ungrounded baseline on `S_gen` (p=0.017 bootstrap, p=0.030
+signed-rank). Against lexical retrieval the downstream difference is not
+reliable (p=0.039 bootstrap but p=0.153 signed-rank), and lexical achieves the
+highest execution success. The structural signal is demonstrated to improve
+retrieval, not generation.
+
+Scores move between runs — the LLM is sampled and C5 outcomes depend on the local
+toolchain. `benchmark/outputs/` is regenerated per run and is not committed.
