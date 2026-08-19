@@ -5,8 +5,6 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from collections import defaultdict
-from typing import Any
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -333,14 +331,38 @@ def train_gnn_embeddings(
 
     return encoder, flat_z
 
-def save_embeddings(path: str | Path, node_ids: list[int], embeddings: torch.Tensor) -> None:
+def save_embeddings(
+    path: str | Path,
+    node_ids: list[int],
+    embeddings: torch.Tensor,
+    display_names: dict[int, str] | None = None,
+) -> None:
+    """Persist embeddings in the format implied by the file suffix.
+
+    A `.jsonl` path is written as one record per line matching the layout that
+    `load_embeddings_from_jsonl` expects. Writing the flat `{"node_ids": ...}`
+    payload to a `.jsonl` path -- which this function previously did
+    unconditionally -- produced a cache that the loader rejected with
+    `KeyError: 'element_id'`, leaving the pipeline unable to start until the file
+    was deleted by hand.
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "node_ids": node_ids,
-        "embeddings": embeddings.cpu().tolist(),
-    }
-    target.write_text(json.dumps(payload), encoding="utf-8")
+    vectors = embeddings.cpu().tolist()
+    display_names = display_names or {}
+
+    if target.suffix == ".jsonl":
+        with target.open("w", encoding="utf-8") as f:
+            for nid, vec in zip(node_ids, vectors):
+                record = {"element_id": f"4:local:{nid}", "embedding": vec}
+                if nid in display_names:
+                    record["display_name"] = display_names[nid]
+                f.write(json.dumps(record) + "\n")
+        return
+
+    target.write_text(
+        json.dumps({"node_ids": node_ids, "embeddings": vectors}), encoding="utf-8"
+    )
 
 def load_embeddings(path: str | Path) -> tuple[list[int], torch.Tensor]:
     payload = json.loads(Path(path).read_text(encoding="utf-8"))

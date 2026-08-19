@@ -1,37 +1,25 @@
-# 🧪 `tests/` — Automated Tests
-
-This folder contains automated tests that verify each component works correctly.
-
----
-
-## Running the Tests
+# `tests/`
 
 ```bash
-# Install pytest if needed
-pip install pytest
-
-# Run all tests
-pytest tests/
-
-# Run with verbose output
 pytest tests/ -v
 ```
 
----
+35 tests over a five-node synthetic graph — no real corpus, no LLM, runs in
+about 3 seconds.
 
-## What Gets Tested
+| Area | What is covered |
+|---|---|
+| Feature hashing | determinism, normalisation, empty input |
+| Graph loading | node/edge counts, bidirectional adjacency, `one_hop` |
+| Tensor construction | label grouping, reverse-relation synthesis |
+| Negative sampling | true positives excluded, empty input handled |
+| Encoder / decoder | output dimensions, per-edge scoring, embedding normalisation |
+| Cache persistence | JSON and JSONL round-trips, display-name preservation |
+| Retriever | context shape, lexical surfacing, stopwords, URL-derived names |
+| Validator | C0 binding forms, C5 compile-scope, `re.compile` discrimination |
 
-| Test File | What It Checks |
-|-----------|---------------|
-| `test_graph_rag.py` | GNN encoder, retriever, pipeline end-to-end |
-
-The tests use a small 5-node fake graph (so they run fast) to verify:
-- The GNN can train without crashing
-- The retriever returns the expected number of nodes
-- Retrieval context contains valid Node objects
-
-
----
-### 💡 Architectural Note: Decoupled GNN & Pipeline
-Please note that the **GNN Coder (Retriever)** and the **Integration Pipeline** are strictly decoupled. 
-Any changes, experiments, or updates made to the GNN Coder (such as changing embedding dimensions, training algorithms, or node attributes) will **not** break the core pipeline. The pipeline simply consumes the resulting `research_gnn_embeddings.json` artifact, guaranteeing the system remains perfectly intact and modular.
+The validator tests are regression tests for defects fixed on this branch: C0
+rejected `for xb, yb in loader:`, `except ... as e`, lambda parameters,
+comprehension variables and tuple unpacking; C5 rejected any file containing
+`print(` regardless of whether it sat inside a compiled region. The cache test
+covers a `.jsonl` path that used to receive JSON and fail to reload.
