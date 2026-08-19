@@ -217,14 +217,14 @@ choices in Sections~\ref{sec:retriever} and~\ref{sec:training}.}
               minimum height=6mm,text width=25mm,inner sep=2pt},
   data/.style={box,fill=blue!8},
   proc/.style={box,fill=gray!12},
-  out/.style={box,fill=green!12},
+  final/.style={box,fill=green!12},
   ar/.style={-{Stealth[length=4pt]},thin}]
 \node[data] (docs) {PyTorch docs\\2{,}747 pages};
 \node[proc,below=of docs] (crawl) {BFS crawler\\4-phase extraction};
 \node[data,below=of crawl] (csv) {\texttt{nodes.csv} 24{,}485\\\texttt{edges.csv} 47{,}958};
 \node[proc,below=of csv] (feat) {Text encoder\\1024-D features};
 \node[proc,below=of feat] (hgt) {HGT encoder\\3 layers, 4 heads};
-\node[out,below=of hgt] (emb) {Embedding cache\\24{,}485 $\times$ 256};
+\node[final,below=of hgt] (emb) {Embedding cache\\24{,}485 $\times$ 256};
 \draw[ar] (docs)--(crawl); \draw[ar] (crawl)--(csv);
 \draw[ar] (csv)--(feat);   \draw[ar] (feat)--(hgt);
 \draw[ar] (hgt)--(emb) node[midway,right,font=\tiny] {87 epochs};
@@ -246,7 +246,7 @@ update path, which Section~\ref{sec:limitations} identifies as a limitation.}
               minimum height=6mm,text width=30mm,inner sep=2pt},
   q/.style={box,fill=orange!15},
   proc/.style={box,fill=gray!12},
-  out/.style={box,fill=green!12},
+  final/.style={box,fill=green!12},
   ar/.style={-{Stealth[length=4pt]},thin}]
 \node[q] (query) {User query};
 \node[proc,below=of query] (anchor) {\textcircled{1} Lexical anchors\\scan all 24{,}485 nodes};
@@ -255,7 +255,7 @@ update path, which Section~\ref{sec:limitations} identifies as a limitation.}
 \node[proc,below=of hop]    (rank)  {\textcircled{4} Composite re-rank};
 \node[proc,below=of rank]   (prompt){Prompt builder\\callable vs.\ conceptual};
 \node[proc,below=of prompt] (llm)   {Local LLM\\\texttt{llama3.1:8b}};
-\node[out,below=of llm]     (val)   {Validation C0--C3, C5\\+ targeted repair};
+\node[final,below=of llm]   (val)   {Validation C0--C3, C5\\+ targeted repair};
 \draw[ar] (query)--(anchor)  node[midway,right,font=\tiny] {$k_{\text{seed}}{=}4$};
 \draw[ar] (anchor)--(topo);
 \draw[ar] (topo)--(hop);
