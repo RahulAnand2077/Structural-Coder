@@ -3,26 +3,30 @@ run_comparison.py
 =================
 Compares two things head-to-head on PyTorch coding queries:
 
-  OUR MODEL  — Structural-Coder (Graph-RAG retrieval + GNN embeddings + active
-                code validation).  Does NOT use any external LLM.  The model is
-                purely our knowledge-graph-based code scaffolding pipeline.
+  OUR MODEL  — Structural-Coder: Graph-RAG retrieval over the 24,485-node
+                knowledge graph, whose top-5 symbols are injected into the prompt
+                of a local Ollama model.  The SAME model that serves as the
+                opponent generates our answers, so the only variable is whether
+                graph context is present.
 
-  OPPONENT   — A plain Ollama model (e.g. llama3.1:8b, codellama) with NO
-                retrieval context, NO validation, and NO self-healing.  The model
-                answers from its training-data memory alone.
+  OPPONENT   — The same Ollama model with NO retrieval context.  It answers from
+                its training-data memory alone.
+
+  Both systems are scored by the same grader.  Self-healing is NOT exercised
+  here; this script reports raw first-pass output.  Use CombinedPipeline for the
+  repair loop.
 
 Usage
 -----
   # Start Ollama first:   ollama serve
   # Then run:
-  python amitesh/run_comparison.py --models llama3.1:8b
+  python benchmark/run_comparison.py --models llama3.1:8b
 
   # To test multiple models:
-  python amitesh/run_comparison.py --models llama3.1:8b,codellama,mistral
+  python benchmark/run_comparison.py --models llama3.1:8b,codellama,mistral
 """
 import argparse
 import json
-import os
 import sys
 import time
 import urllib.error
@@ -33,7 +37,7 @@ from pathlib import Path
 # Make sure the project root is on sys.path so we
 # can import from src/ regardless of where we run.
 # ──────────────────────────────────────────────────
-ROOT = Path(__file__).resolve().parent.parent   # Structural-Coder-mohit/
+ROOT = Path(__file__).resolve().parent.parent   # repository root
 sys.path.insert(0, str(ROOT))
 
 from src.research_pipeline.pipeline import CsvFirstResearchPipeline
@@ -96,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     opponents = [m.strip() for m in args.models.split(",") if m.strip()]
-    queries   = json.loads(Path(args.queries_file).read_text(encoding="utf-8"))
+    queries   = json.loads((ROOT / args.queries_file).read_text(encoding="utf-8"))
 
     print(SEPARATOR)
     print("  STRUCTURAL-CODER (Graph-RAG) vs Standalone Ollama Models")
@@ -257,10 +261,15 @@ def _markdown_report(results, queries, opponents, modes) -> str:
         "",
         "| | Structural-Coder (Ours) | Standalone Ollama |",
         "|---|---|---|",
-        "| **Retrieval** | Graph-RAG + GNN (24K-node graph) | ❌ None |",
-        "| **Validation** | C0–C5 active code checks | ❌ None |",
-        "| **Self-healing** | Automatic fix loop | ❌ None |",
-        "| **LLM** | ❌ Not used — pure graph retrieval | ✅ Full Ollama model |",
+        "| **Retrieval** | Graph-RAG + GNN (24,485-node graph) | None |",
+        "| **LLM** | Same Ollama model as the opponent | Same Ollama model |",
+        "| **Prompt** | Query + top-5 retrieved symbols | Query only |",
+        "| **Validation** | C0–C5, applied identically to both | C0–C5, applied identically to both |",
+        "| **Self-healing** | Not exercised in this script | Not exercised in this script |",
+        "",
+        "> `retrieval` is 0 for the standalone system by construction — it has no",
+        "> graph to search — so 0.4 of the final score is unreachable for it. Compare",
+        "> the grounding and validity columns for a like-for-like reading of the code.",
         "",
         "## Average Scores",
         "",
