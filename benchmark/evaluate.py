@@ -188,6 +188,7 @@ def main() -> None:
     p.add_argument("--no-llm", action="store_true", help="retrieval metrics only; no Ollama needed")
     p.add_argument("--allow-exec", action="store_true", help="EXECUTE generated code to measure execution accuracy")
     p.add_argument("--exec-timeout", type=int, default=60)
+    p.add_argument("--limit", type=int, default=0, help="evaluate only the first N queries (0 = all)")
     p.add_argument("--output-json", default="benchmark/outputs/evaluation.json")
     p.add_argument("--output-report", default="benchmark/outputs/evaluation_report.md")
     args = p.parse_args()
@@ -196,6 +197,8 @@ def main() -> None:
     queries = json.loads((ROOT / args.queries_file).read_text(encoding="utf-8"))
     gt_raw = json.loads((ROOT / args.ground_truth).read_text(encoding="utf-8"))
     truth = {e["query"]: e for e in gt_raw["queries"]}
+    if args.limit:
+        queries = queries[:args.limit]
     missing = [q for q in queries if q not in truth]
     if missing:
         print(f"  warning: {len(missing)} queries lack ground-truth annotation; "
@@ -219,13 +222,21 @@ def main() -> None:
     rows: list[dict] = []
     total = len(queries) * len(systems) * args.samples
     done = 0
+    partial = ROOT / args.output_json
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    partial = partial.with_suffix(".partial.json")
+    t_start = time.time()
     for query in queries:
         t = truth.get(query, {"expected_symbols": [], "scope": "unannotated"})
         for system in systems:
             for _ in range(args.samples):
                 rows.append(evaluate_once(pipeline, lexical, system, query, t, args, all_names))
                 done += 1
-                print(f"\r  [{done}/{total}] {system:<12} {query[:44]:<46}", end="", flush=True)
+                elapsed = time.time() - t_start
+                eta = (elapsed / done) * (total - done) / 60 if done else 0
+                print(f"  [{done}/{total}] eta {eta:5.1f}m  {system:<12} {query[:40]}", flush=True)
+                # Persist after every row; a 100-minute run must survive interruption.
+                partial.write_text(json.dumps(rows))
     print()
 
     report = build_report(rows, systems, args)
