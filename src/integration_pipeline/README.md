@@ -1,48 +1,49 @@
-# 🛡️ `src/integration_pipeline/` — The Quality Inspector
+# `src/integration_pipeline/` — loading, validation and repair
 
-Once code has been retrieved or generated, this module **checks it for errors** and
-can automatically **fix** problems it finds.
+Loads the CSV graph, provides the keyword-only retrieval baseline, and validates
+generated code.
 
----
+| File | Role |
+|---|---|
+| `graph_loader.py` | `CsvGraph`, `Node`, `Edge`; adjacency and reverse adjacency; `one_hop` / `multi_hop` / `highest_degree` |
+| `retriever.py` | `GraphRetriever` — the lexical baseline used for ablation |
+| `validator.py` | `ActiveValidator` — the C0–C5 checks and targeted repairs |
+| `pipeline.py` | `CombinedPipeline` — retrieval plus the self-healing loop |
 
-## Files in This Folder
+## Validation checks
 
-| File | What It Does (Plain English) |
-|------|------------------------------|
-| `graph_loader.py` | Loads the graph from CSV files |
-| `retriever.py` | Alternative keyword-based graph search (the "lexical" retriever) |
-| `validator.py` | Runs 6 safety checks on any generated code |
-| `pipeline.py` | Combines retrieval + validation + self-healing |
+There are **five** checks. The numbering is historical and skips C4.
 
----
+| Check | What it verifies |
+|---|---|
+| **C0** | The code parses; every `import` resolves via `importlib.util.find_spec`; every loaded name is imported, defined, or a builtin |
+| **C1** | If the code touches CUDA, it is guarded by `torch.cuda.is_available()` |
+| **C2** | When `target_hardware` implies a GPU, the code actually moves work to the device |
+| **C3** | `torch` is importable in the current runtime |
+| **C5** | Compile probe. An explicit `torch._dynamo.graph_break()` fails outright; `.item()` and `print()` fail only inside a compiled region. The snippet then runs in a subprocess with `torch.compile` forced to the eager backend under `TORCH_LOGS=graph_breaks`, failing on a logged graph break, a runtime exception, or a non-zero exit |
 
-## 🔬 The 6 Validation Checks (C0 to C5)
+There is **no** `getattr`-based API-existence check and **no** dtype or
+mixed-precision check. Earlier revisions of this file described both; they were
+never implemented.
 
-Think of this as a car inspection — we check different parts of the code one by one:
+Each check returns `pass`, `skipped` or `fail`. `ValidationReport.passed_strict`
+requires every check to pass; `passed_with_skips` tolerates skips. Scoring credits
+a skip as 0.5.
 
-| Check | Name | What We Test |
-|-------|------|-------------|
-| **C0** | Import Check | Does the code import `torch`? |
-| **C1** | Syntax Check | Can Python parse the code (no typos)? |
-| **C2** | API Existence | Do the PyTorch functions called actually exist? |
-| **C3** | Compile Probe | Can `torch.compile()` accept this without crashing? |
-| **C4** | Device Guard | Is CUDA used safely (with `is_available()` checks)? |
-| **C5** | Dtype Safety | Are data types mixed safely (no float16/bfloat16 mistakes)? |
+On macOS without a working C++ toolchain, C5 environment failures are downgraded
+to `skipped` rather than `fail` (`c5_mode="auto"`). Pass `c5_mode="strict"` to
+disable that.
 
-If a check **fails**, the self-healing loop modifies the code and re-checks (up to 3 times).
+## Self-healing
 
----
+`CombinedPipeline.run(..., enable_self_heal=True)` re-validates after each
+targeted repair, up to `max_repair_iterations` (default 3): insert `import
+torch` (C0), add a device guard and rewrite `.cuda()` → `.to(device)` (C1),
+promote a GPU path (C2), strip graph-break patterns (C5). The benchmark scripts
+do not invoke this loop; they score raw first-pass output.
 
-## 🔄 Lexical Retriever
+## Lexical retriever modes
 
-The `retriever.py` here uses three search modes:
-
-- **Microscope** — deep 1-hop neighbourhood of one node
-- **Detective** ✅ (default) — 2-hop exploration of up to 600 nodes
-- **Telescope** — returns the 30 most connected nodes regardless of query
-
-
----
-### 💡 Architectural Note: Decoupled GNN & Pipeline
-Please note that the **GNN Coder (Retriever)** and the **Integration Pipeline** are strictly decoupled. 
-Any changes, experiments, or updates made to the GNN Coder (such as changing embedding dimensions, training algorithms, or node attributes) will **not** break the core pipeline. The pipeline simply consumes the resulting `research_gnn_embeddings.json` artifact, guaranteeing the system remains perfectly intact and modular.
+- `microscope` — 1-hop neighbourhood of the seed
+- `detective` (default) — 2-hop, up to 600 nodes
+- `telescope` — the 30 highest-degree nodes, ignoring the query

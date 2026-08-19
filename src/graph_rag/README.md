@@ -1,72 +1,45 @@
-# 🔍 `src/graph_rag/` — The Smart Searcher (Graph-RAG Engine)
+# `src/graph_rag/` — retrieval engine
 
-This module is the **brain** of the system. It uses a **Heterogeneous Graph Neural Network (HGTConv)** to search the 24K-node PyTorch knowledge graph by meaning — not just keywords.
+| File | Role |
+|---|---|
+| `gnn_encoder.py` | `HeteroGraphEncoder` (HGTConv), `LowRankBilinearDecoder`, hashed text features, embedding loaders |
+| `retriever.py` | `GraphRAGRetriever` — anchors → topological expansion → re-rank |
 
----
+## Two encoders, two dimensions
 
-## Files in This Folder
+The committed embeddings come from [`notebooks/gnn_encoder_improved.ipynb`](../../notebooks/gnn_encoder_improved.ipynb):
+1024-D input features → **3** HGTConv layers, 4 heads, hidden 256 → **256-D**
+output, trained for 87 epochs (configured 400, early-stopped).
 
-| File | What It Does |
-|------|--------------|
-| `gnn_encoder.py` | Trains the Heterogeneous GNN (HGTConv) to give every node a smart embedding |
-| `retriever.py` | Uses those embeddings to find nodes closest to your question |
+`gnn_encoder.py` is a lighter in-repo port — **2** layers, **96-D** by default —
+that runs only when no cache file exists. If you see the two dimensions disagree,
+this is why.
 
----
+## Retrieval
 
-## 🧠 GNN Architecture (HeteroGraphEncoder)
+The embeddings encode **graph position, not language**, so a query cannot be
+embedded and compared directly. There is no text encoder in this system.
+Retrieval instead enters the graph lexically:
 
-The GNN is based on **HGTConv (Heterogeneous Graph Transformer)** and processes 9 distinct node types:
-`API_Class`, `API_Method`, `API_Function`, `API_Parameter`, `API_Endpoint`, `CodeSnippet`, `Concept`, `PyTorchConcept`, `DeprecatedAPI`
+1. **Lexical anchor discovery** — brute-force token overlap over all 24,485 nodes,
+   scoring `label + name + url`, keeping `seed_k` anchors (default 4).
+2. **Topological expansion** — mean anchor vector, cosine over the 256-D
+   embeddings, top 20. This reaches APIs sharing *edges* with the anchors but no
+   keywords with the query.
+3. **1-hop graph expansion** — walk `adj` and `rev_adj` from the anchors.
+4. **Composite re-rank** — `1.0·gnn + 2.0·lexical + 0.05·min(20, degree)`, plus
+   +1.0 for callable APIs, +0.3 for `PyTorchConcept`, +0.5 for a non-empty name,
+   −0.5 for bare documentation endpoints.
 
-```
-Raw CSV Text Features (hashed → 128-dim)
-         │
-         ▼
-[Input Projection]  ← Per-node-type Linear + LayerNorm
-         │
-         ▼
-[HGTConv Layer 1]  ← 4-head attention across typed edges
-         │
-[HGTConv Layer 2]  ← Residual passthrough for isolated types
-         │
-[HGTConv Layer 3]
-         │
-         ▼
-[Jumping Knowledge (JK)]  ← Concat all layer outputs
-         │
-         ▼
-[Final Linear]  → 96-dim L2-normalized embedding per node
-```
+Only the top **5** ranked nodes reach the prompt.
 
-### Training: What Makes It Smarter
+> Because `_searchable_text` includes the node URL, a documentation page whose URL
+> contains two query tokens earns +4.0 from the lexical term — more than the +1.0
+> callable-API bonus. Doc pages consequently occupy a majority of prompt slots on
+> many queries. Measure it with `python benchmark/evaluate.py --no-llm`.
 
-| Upgrade | What It Does |
-|---------|--------------|
-| **Supervision Isolation** | Only 6 semantic relations used for loss (`IMPLEMENTS`, `CONTAINS`, `HAS_PARAM`, `CALLS`, `RELATED_TO`, `REPLACES`). Structural edges (`EXPLAINS`, `REFERENCES`) used only for message-passing. |
-| **Hard Negative Sampling** | Samples degree-weighted negative edges filtered to exclude true positives — prevents contradictory training signal. |
-| **Gradient Clipping** | `max_norm=2.0` stabilizes HGT attention during backprop. |
-| **LowRankBilinearDecoder** | Factored scorer `(z@U)·(z@V)` with rank=32 — avoids over-parameterising on rare relations. |
+## Embedding cache
 
----
-
-## 🗺️ Retrieval Strategy
-
-1. **Seed Selection** — Find the 4 best starting nodes using GNN cosine similarity
-2. **Graph Expansion** — Follow 1-hop edges to gather related neighbours
-3. **Hybrid Re-Ranking** — Combine GNN score + keyword overlap + graph degree → final top-K list
-
----
-
-## 💾 Embedding Cache
-
-After the first run, embeddings are saved to `artifacts/research_gnn_embeddings.json`. On all subsequent runs, this file is loaded instantly — no retraining needed.
-
-To force a full retrain, simply delete the cache file:
-```bash
-rm artifacts/research_gnn_embeddings.json
-```
-
----
-
-### 💡 Architectural Note: Decoupled GNN & Pipeline
-The **GNN Encoder** and the **Integration Pipeline** are strictly decoupled. Any changes to the GNN (dimensions, training algorithm, node attributes) will **not** break the pipeline. The pipeline simply reads the resulting `research_gnn_embeddings.json` artifact.
+`outputs/gnn_embeddings.jsonl` (24,485 × 256-D plus `display_name`) is the
+default and the only file inference needs. `outputs/gnn_embeddings.pt` loads
+faster but carries no display names, so fully-qualified symbol enrichment is lost.
