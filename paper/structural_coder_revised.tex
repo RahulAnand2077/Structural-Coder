@@ -46,16 +46,18 @@ annotated expected API symbols, against both a zero-context baseline and a
 keyword-only Graph-RAG baseline, under a single scoring formula applied to every
 system. The structural signal improves retrieval substantially: Recall@5 rises
 from 0.078 to 0.278 and mean reciprocal rank from 0.106 to 0.264, significant
-under both a paired bootstrap and a Wilcoxon signed-rank test. Downstream the
-picture is markedly different. Graph grounding raises compilation success from
-\CompStd{} to \CompOurs{}, yet execution success does not improve, and overall
-generation quality is statistically indistinguishable from the ungrounded
-baseline. We analyse this divergence---retrieved symbols are genuine and
-importable, so more programs parse and resolve, but they are frequently
-misapplied, so no more of them run---and argue that retrieval precision alone is
-insufficient for API-correct synthesis. We report the negative downstream result
-alongside the positive retrieval result, together with a measured ceiling on
-achievable recall.
+under both a paired bootstrap and a Wilcoxon signed-rank test. Downstream the gains
+attenuate sharply. Graph grounding improves generation quality over the
+ungrounded baseline by a small but significant margin ($S_{\text{gen}}$
+\SgenStd{} to \SgenOurs{}, $p=\pSgenStd$), driven by grounding and compilation
+success rather than by execution: compilation rises from \CompStd{} to
+\CompOurs{} while execution reaches only \ExecOurs{}, and code validity is
+unchanged. Against the keyword-only baseline the structural signal yields a
+3.6-fold retrieval gain but no reliable downstream advantage. We analyse this
+attenuation---retrieved symbols are genuine and importable, so more programs
+parse and resolve, but naming an API is not using it correctly---and argue that
+retrieval precision alone is a weak lever on end-to-end correctness. We report a
+measured ceiling on achievable recall alongside the gains.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -613,24 +615,37 @@ $S_{\text{final}} = \SfinalOurs$ against $\SfinalStd$ for the standalone
 model. That comparison is not informative on its own. Roughly three quarters of
 the difference is the retrieval term of Equation~\ref{eq:final}, which a system
 with no retriever scores at zero by construction. The like-for-like comparison is
-$S_{\text{gen}}$, and there the systems are close: $\SgenOurs$ for Graph-RAG
-against $\SgenStd$ ungrounded, a difference that does not reach significance
-(Table~\ref{tab:gensig}).
+$S_{\text{gen}}$: $\SgenOurs$ for Graph-RAG against $\SgenStd$ ungrounded.
+That difference is small but statistically reliable, at $p=\pSgenStd$ under the
+paired bootstrap and $p=0.030$ under the signed-rank test.
 
-We state this plainly: \emph{on this benchmark, with an 8B model, graph
-grounding does not measurably improve the quality of the generated code.} The
-retrieval improvement of Section~\ref{sec:retrievalresults} is real and large,
-but it does not propagate to the generated artefact.
+The effect is therefore real and modest, and it is important to see where it does
+and does not come from. Grounding improves significantly against both baselines
+($+0.052$ over ungrounded, $+0.058$ over lexical), confirming that retrieved
+symbols are actually being used. Validity does not move at all ($0.908$ against
+$0.888$, $p=0.34$): the retrieved context does not make code more likely to pass
+the static and compile checks. Against the \emph{lexical} baseline the evidence
+is weaker still---$S_{\text{gen}}$ separates under the bootstrap ($p=0.039$) but
+not under the signed-rank test ($p=0.153$), so we do not claim the learned
+structural signal improves generation over keyword retrieval.
+
+The honest summary is that a 3.6-fold retrieval improvement converts into roughly
+a $0.03$ improvement in generation quality. The mechanism of that attenuation is
+the subject of the next section.
+
+\input{results_tables}
 
 \subsection{Compilation and Execution Diverge}
 \label{sec:divergence}
-The component metrics explain why, and the pattern is consistent rather than
-noisy. Compilation success---the snippet parses and every import resolves---rises
-from $\CompStd$ ungrounded to $\CompOurs$ with graph context. Execution
-success---the snippet runs to completion---does not follow, at $\ExecOurs$
-against $\ExecStd$.
+The component metrics explain the attenuation. Compilation success---the
+snippet parses and every import resolves---rises from $\CompStd$ ungrounded to
+$\CompOurs$ with graph context, a gain of ten points. Execution success---the
+snippet runs to completion---rises only from $\ExecStd$ to $\ExecOurs$, and the
+keyword-only baseline reaches $0.260$, higher than either. Whatever the learned
+structural signal contributes to finding the right symbols, it does not
+contribute to making them run.
 
-Grounding therefore buys \emph{referential} correctness without buying
+Grounding therefore buys \emph{referential} correctness far more cheaply than
 \emph{behavioural} correctness. The retrieved symbols are genuine PyTorch
 entities with correct fully-qualified paths, so the generator stops inventing
 module names and more programs survive import resolution. But naming an API is
@@ -647,8 +662,9 @@ of the two, and we suggest both be reported as standard for retrieval-augmented
 code generation.
 
 It also bounds what retrieval-side work can achieve. Improving Recall@5 further
-will produce more correctly-named symbols and, on this evidence, not more correct
-programs. Closing the gap requires carrying signature and constraint information
+will produce more correctly-named symbols and, on this evidence, only marginally
+more correct programs; the observed elasticity is roughly $0.03$ of
+$S_{\text{gen}}$ for a 3.6-fold retrieval gain. Closing the gap requires carrying signature and constraint information
 into the prompt, or validating behaviour and repairing against it---the
 self-healing loop of Section~V-B, which is deliberately not exercised in these
 measurements, is the natural place for that.
@@ -679,12 +695,10 @@ whether generated imports resolve.
 \subsection{Limitations}
 \label{sec:limitations}
 
-\textbf{Retrieval gains do not reach the artefact.} The central negative
-result of this work, established in Section~\ref{sec:divergence}: a 3.6-fold
-improvement in Recall@5 produces no measurable improvement in generated code
-quality. Any claim that better API retrieval yields better code must be
-demonstrated end to end rather than assumed, and on this evidence the assumption
-does not hold at 8B scale.
+\textbf{Retrieval gains attenuate downstream.} A 3.6-fold improvement in
+Recall@5 yields roughly $0.03$ in $S_{\text{gen}}$, and no reliable advantage
+over keyword retrieval on generation quality. Any claim that better API retrieval
+yields better code must be demonstrated end to end rather than assumed.
 
 \textbf{No text encoder.} Queries reach the graph only by keyword matching
 against node names and documentation URLs. A query phrased entirely in synonyms
@@ -737,10 +751,11 @@ Two results follow, and they point in opposite directions. Structural retrieval
 works: on a 50-query benchmark with annotated expected symbols, the learned
 signal improves Recall@5 by a factor of 3.6 and MRR by a factor of 2.5 over
 keyword-only retrieval, significant under two paired tests. Structural retrieval
-is also not sufficient: the same context raises compilation success from
-$\CompStd$ to $\CompOurs$ while leaving execution success and overall generation
-quality statistically unchanged against an ungrounded baseline. Grounding
-supplies correct API names, not correct API use.
+is also far from sufficient: the same context improves generation quality over an
+ungrounded baseline by only $0.036$ ($p=\pSgenStd$), raises compilation success
+by ten points but execution success by six, and shows no reliable generation
+advantage over keyword-only retrieval. Grounding supplies correct API names much
+more readily than correct API use.
 
 We therefore make a narrower claim than the framing of retrieval-augmented code
 generation usually invites. A better retriever is a prerequisite for

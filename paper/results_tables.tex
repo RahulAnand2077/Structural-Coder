@@ -1,0 +1,37 @@
+% ---- Generation quality (auto-generated; do not hand-edit) ----
+\begin{table}[t]
+\caption{Generation quality over 50 queries with 95\% bootstrap confidence intervals. $S_{\text{gen}}$ is the like-for-like comparison, since it excludes the retrieval term that the standalone system cannot earn. Compilation success requires the snippet to parse with all imports resolvable; execution success requires it to run to completion in a subprocess.}
+\label{tab:generation}
+\centering\footnotesize
+\begin{tabular}{lccc}
+\toprule
+\textbf{Metric} & \textbf{Standalone LLM} & \textbf{Lexical RAG} & \textbf{Graph-RAG (ours)}\\
+\midrule
+Grounding & 0.261 [0.19, 0.33] & 0.256 [0.19, 0.33] & \textbf{0.313} [0.24, 0.40]\\
+Validity (C0--C5) & 0.888 [0.85, 0.92] & \textbf{0.908} [0.88, 0.94] & \textbf{0.908} [0.87, 0.94]\\
+Compilation success & 0.640 [0.50, 0.78] & 0.680 [0.54, 0.80] & \textbf{0.740} [0.62, 0.86]\\
+Execution success & 0.180 [0.08, 0.30] & \textbf{0.260} [0.14, 0.38] & 0.240 [0.12, 0.36]\\
+$S_{\text{gen}}$ & 0.575 [0.53, 0.62] & 0.582 [0.54, 0.62] & \textbf{0.611} [0.56, 0.66]\\
+$S_{\text{final}}$ & 0.345 [0.32, 0.37] & 0.403 [0.37, 0.43] & \textbf{0.584} [0.55, 0.61]\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---- Generation significance (auto-generated) ----
+\begin{table}[t]
+\caption{Paired significance of Graph-RAG against each baseline on generation quality, over per-query means.}
+\label{tab:gensig}
+\centering\footnotesize
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{Baseline} & \textbf{Metric} & \textbf{Base} & \textbf{Ours} & \textbf{Boot. $p$} & \textbf{Wilc. $p$}\\
+\midrule
+Standalone LLM & Grounding & 0.261 & 0.313 & 0.0248 & 0.0979\\
+Standalone LLM & Validity & 0.888 & 0.908 & 0.3400 & 0.3936\\
+Standalone LLM & $S_{\text{gen}}$ & 0.575 & 0.611 & 0.0168 & 0.0297\\
+Lexical RAG & Grounding & 0.256 & 0.313 & 0.0012 & 0.0125\\
+Lexical RAG & Validity & 0.908 & 0.908 & 0.9160 & 0.6379\\
+Lexical RAG & $S_{\text{gen}}$ & 0.582 & 0.611 & 0.0386 & 0.1531\\
+\bottomrule
+\end{tabular}
+\end{table}
