@@ -623,9 +623,18 @@ The explanation is corpus composition. Only 677 of the 24{,}485 nodes are
 callable entities (Table~\ref{tab:taxonomy}); most expected symbols are
 reachable only through the documentation pages that describe them. Preferring
 callable nodes discards the coverage that makes retrieval work. This is a
-limitation of the corpus rather than of the ranking function, and it indicates
-that denser extraction of callable entities---not re-weighting---is the
-productive direction.
+limitation of the corpus rather than of the ranking function.
+
+We can bound how much is recoverable. The PyTorch documentation publishes a
+Sphinx object inventory listing every documented Python object with its type,
+containing 7{,}503 functions, classes and methods---11.1 times the callable
+entities our crawler extracted. Measured against the benchmark's expected
+symbols, the current corpus reaches 42.3\% of them as callable nodes, whereas
+merging the inventory would reach 93.6\%. The extraction phase, not the crawl
+coverage or the ranking function, is what limits this system: the pages were
+visited, but their callable declarations were not fully recovered. We report this
+as a measured diagnosis rather than as a result, since incorporating the
+inventory would change the corpus on which every number here was obtained.
 
 \begin{table}[t]
 \caption{Weight given to a documentation-URL token match, swept over the 45
@@ -750,12 +759,15 @@ against node names and documentation URLs. A query phrased entirely in synonyms
 of its target API cannot retrieve it. This is the principal limitation of the
 design and the largest single opportunity for improvement.
 
-\textbf{Sparse callable coverage.} Recall@5 is 0.278 against a ceiling of
-0.889, and only 41.8\% of prompt slots carry an importable symbol. Section
-\ref{sec:urlablation} shows these cannot be improved together by re-weighting:
-the corpus contains only 677 callable entities, so retrieval depends on
-documentation pages for most of its coverage. Extracting callable entities more
-densely from the same pages is the necessary fix.
+\textbf{Sparse callable coverage---the binding constraint.} Recall@5 is
+0.278 against a ceiling of 0.889, and only 41.8\% of prompt slots carry an
+importable symbol. Section~\ref{sec:urlablation} shows these cannot be improved
+together by re-weighting, and quantifies the underlying cause: the corpus holds
+677 callable entities where the documentation's own object inventory exposes
+7{,}503, and merging it would raise coverage of the benchmark's expected symbols
+from 42.3\% to 93.6\%. Nearly every retrieval limitation reported here is
+downstream of that extraction gap rather than of the retrieval method, and we
+regard closing it as a precondition for interpreting further ranking work.
 
 \textbf{Fixed documentation snapshot.} The graph is a static crawl. New or
 renamed APIs require a complete re-crawl, re-encoding and re-training; no
@@ -810,9 +822,10 @@ version-correct synthesis, not a solution to it, and evaluations reporting only
 parse-level or compilation-level success will overstate what retrieval
 contributes.
 
-Future work follows from the measurements. On the retrieval side, denser extraction of
-callable API entities from the crawled pages addresses the coverage limit that
-Section~\ref{sec:urlablation} identifies, and a text encoder aligned to the structural space would
+Future work follows from the measurements. On the retrieval side the priority is
+unambiguous: merging the documentation's Sphinx object inventory would raise
+callable coverage of the benchmark's expected symbols from 42.3\% to 93.6\% and
+is a prerequisite for interpreting any further ranking work. A text encoder aligned to the structural space would
 remove the dependence on lexical anchoring. On the generation side---now the
 binding constraint---the priority is carrying signatures and argument constraints
 into the prompt alongside symbol names, and exercising the repair loop against
@@ -825,7 +838,8 @@ The knowledge graph, embedding cache, benchmark queries, expected-symbol
 annotations and evaluation harness are released with this paper. All reported
 numbers are produced by a single command and rendered into the tables of this
 manuscript by a generator script, so no figure in this paper is transcribed by
-hand. Inference requires no GPU.
+hand. The ranking ablation of Section~\ref{sec:urlablation} and the corpus
+coverage analysis are each reproduced by a dedicated script. Inference requires no GPU.
 
 \begin{thebibliography}{11}
 \bibitem{graphcoder} X. Liu \emph{et al.}, ``GraphCoder: Enhancing repository-level code completion via code context graph-based retrieval and language model,'' 2024.
