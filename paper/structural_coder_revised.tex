@@ -1,0 +1,694 @@
+%% Structural Coder — revised manuscript (Paper ID 131)
+%% Compile: pdflatex -> bibtex -> pdflatex x2   (IEEEtran conference class)
+%%
+%% REVISION STATUS
+%%   Sections I-VI, IX, X : complete.
+%%   Section VIII-A/B     : retrieval results are final and measured.
+%%   Section VIII-C       : generation results are marked \TODO and require a run of
+%%                          `python benchmark/evaluate.py --samples 3 --allow-exec`
+%%                          with Ollama serving. See paper/REVISION_NOTES.md Part 3.
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+
+\newcommand{\TODO}[1]{\textcolor{red}{\textbf{[#1]}}}
+
+\begin{document}
+
+\title{Structural Context Awareness for PyTorch~2.x Code Synthesis\\
+Through Graph Retrieval-Augmented Generation}
+\author{\IEEEauthorblockN{Amitesh Sinha, Rahul Anand, and Mohit}}
+\maketitle
+
+\begin{abstract}
+Large language models frequently generate PyTorch code that is syntactically
+valid but inconsistent with PyTorch~2.x conventions, a failure mode we refer to
+as \emph{version drift}. Models reproduce 1.x idioms, apply \texttt{torch.compile}
+incorrectly, and omit device guards. We present Structural Coder, a Graph
+Retrieval-Augmented Generation (Graph-RAG) system built on a heterogeneous
+knowledge graph of 24{,}485 PyTorch~2.x API nodes and 47{,}958 typed edges. A
+Heterogeneous Graph Transformer (HGT) encoder learns 256-dimensional structural
+embeddings, which a hybrid retriever combines with lexical anchoring and
+single-hop graph expansion. Retrieved context is partitioned into callable API
+entities and read-only conceptual material before prompting a local language
+model, and generated code is checked by a five-stage validation suite with
+targeted repair. On a 50-query PyTorch~2.x benchmark with annotated expected
+symbols, the proposed retriever improves Recall@5 from 0.078 to 0.278 and mean
+reciprocal rank from 0.106 to 0.264 over a keyword-only Graph-RAG baseline, both
+significant under a paired bootstrap and a Wilcoxon signed-rank test. We report
+these gains alongside a measured ceiling on achievable recall and an explicit
+account of where the current retriever fails.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Graph RAG, PyTorch 2.x, heterogeneous graph neural network, code generation,
+retrieval-augmented generation, active validation, knowledge graph
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Deep learning frameworks evolve rapidly, which presents a persistent challenge
+for automated code generation. Contemporary language models are trained on
+corpora that predate the current release and therefore lack reliable knowledge
+of recent PyTorch APIs. The PyTorch~2.x series introduced substantial additions
+including \texttt{torch.compile}, the Triton backend, \texttt{torch.export},
+TorchDynamo, and Fully Sharded Data Parallelism (FSDP). These are not
+incremental changes: they alter the execution model, and PyTorch~1.x code no
+longer behaves equivalently. A model trained predominantly on 1.x sources
+continues to emit \texttt{DataParallel} where FSDP is appropriate, and routinely
+omits device guards.
+
+Conventional RAG systems retrieve flat documentation chunks by semantic
+similarity. This is adequate for question answering but insufficient for API
+code synthesis. PyTorch APIs are densely interrelated: classes inherit from one
+another, functions declare parameters, modern patterns replace deprecated ones,
+and code snippets implement conceptual material. A retriever that ignores these
+relations may return material that appears topically relevant yet is
+functionally wrong---for example, an older \texttt{autocast} signature where a
+compile-safe formulation is required.
+
+This paper presents Structural Coder, which represents the PyTorch~2.x API as a
+typed knowledge graph and applies a graph neural network to retrieval over it.
+The central claim is that useful code generation requires \emph{structurally
+coherent} context---the correct APIs together with their relationships---rather
+than topically similar text. Figures~\ref{fig:offline} and~\ref{fig:online}
+show the offline and online pipelines respectively.
+
+The contributions of this work are:
+
+\begin{itemize}
+  \item A heterogeneous knowledge graph of 24{,}485 PyTorch~2.x nodes and
+        47{,}958 typed edges, constructed by breadth-first crawling of the
+        official documentation.
+  \item An HGT encoder trained with relation-aware link prediction under
+        supervision isolation, producing 256-dimensional embeddings for every
+        node.
+  \item A hybrid retrieval procedure combining lexical anchoring, topological
+        expansion in embedding space, single-hop graph traversal, and composite
+        re-ranking.
+  \item A five-stage validation suite covering static resolution, device
+        guarding, hardware alignment, runtime availability, and a subprocess
+        graph-break probe, with targeted repair.
+  \item A 50-query PyTorch~2.x benchmark with annotated expected API symbols,
+        evaluated with standard retrieval metrics and paired significance
+        testing against a keyword-only baseline and a zero-context baseline.
+\end{itemize}
+
+\section{Related Work}
+
+\subsection{Graph-Enhanced Code Generation}
+GraphCoder~\cite{graphcoder} performs repository-level code completion using
+control-flow and data-flow graphs, which improve retrieval over flat context. It
+does not model framework-specific API hierarchies and is therefore not directed
+at version-constrained generation. The Code Graph Model~\cite{cgm} integrates
+graph representations within the language model architecture for
+repository-level tasks, demonstrating that graph-structured context outperforms
+flat text. Our work differs in targeting a fixed-version API knowledge graph
+rather than source repository graphs, and in running entirely on local models
+that do not require specialised hardware. Phan et al.~\cite{phan} showed that
+embedding API dependency graphs into neural representations substantially
+improves generated code quality; this motivated our use of typed relations such
+as \texttt{CALLS}, \texttt{IMPLEMENTS} and \texttt{HAS\_PARAM} to capture more
+than name-level similarity.
+
+\subsection{Graph Retrieval-Augmented Generation}
+Zhang et al.~\cite{survey} present a comprehensive survey of Graph-RAG systems,
+categorising them by graph type and retrieval strategy. They observe that most
+systems use graphs only for indexing and lack structural embedding models that
+encode relational meaning, which is the gap our HGT encoder addresses. Chen et
+al.~\cite{chen} compared AST-derived graphs against LLM-extracted knowledge
+graphs, finding that the latter contain hallucinated edges while the former miss
+semantic relations. We avoid both by crawling official documentation directly.
+He et al.~\cite{gretriever} proposed G-Retriever, which extracts subgraphs via a
+prize-collecting Steiner tree formulation. It is designed for textual question
+answering rather than structured code synthesis; our single-hop expansion is a
+simpler and faster alternative suited to interactive latency budgets.
+
+\subsection{Hybrid Reasoning over Knowledge Graphs}
+Think-on-Graph~2.0~\cite{tog2} has language models explore knowledge graphs by
+beam search, showing that multi-hop traversal substantially improves factual
+accuracy. We adopt a single-hop policy for latency reasons. The local-to-global
+approach~\cite{localglobal} constructs hierarchical community summaries; their
+treatment of granularity informed our separation of \texttt{Concept},
+\texttt{API\_Function} and \texttt{CodeSnippet} node types so that the generator
+receives the appropriate kind of context. Hu et al.~\cite{inline} showed that
+repository-level inlining reduces hallucination, but did not address
+version-specific API constraints.
+
+\subsection{Identified Research Gap}
+None of these systems addresses version-specific API constraints or the boundary
+between deprecated and current idioms. No existing system combines a
+framework-specific typed knowledge graph, a trained GNN, hybrid retrieval and
+executable code validation in a single pipeline.
+
+\section{Dataset Construction}
+
+\subsection{Knowledge Graph Corpus}
+The knowledge graph was built from the official PyTorch documentation at
+\url{docs.pytorch.org/docs/stable/}. A breadth-first crawler starting from the
+table-of-contents index traversed 2{,}747 documentation pages. Extraction
+proceeded in four phases: concept identification, API detail parsing, relation
+extraction, and finally wiring of \texttt{REPLACES} edges linking deprecated
+APIs to their successors.
+
+\subsection{Graph Statistics and Storage}
+The resulting graph contains 24{,}485 nodes and 47{,}958 typed directed edges.
+Node text was encoded with the \texttt{mxbai-embed-large-v1} sentence encoder
+into 1024-dimensional vectors and stored on the nodes in a Neo4j database,
+supporting both semantic search and structural traversal. CSV exports of nodes
+and edges are maintained for reproducibility and are the artefacts consumed at
+inference time.
+
+\subsection{Node and Edge Taxonomy}
+Table~\ref{tab:taxonomy} gives the composition of the graph. Nine node types
+distinguish callable entities from conceptual documentation, which is what
+allows the prompt builder to separate importable symbols from read-only
+material. Eight edge types encode distinct structural relations:
+\texttt{CONTAINS} (module membership), \texttt{CALLS} (invocation),
+\texttt{HAS\_PARAM} (parameter declaration), \texttt{IMPLEMENTS} (pattern
+instantiation), \texttt{EXPLAINS} (concept to code), \texttt{REPLACES}
+(deprecation successor), \texttt{REFERENCES} (cross-module citation) and
+\texttt{RELATED\_TO} (semantic affinity).
+
+\begin{table}[t]
+\caption{Composition of the knowledge graph. The distribution is heavily skewed
+toward conceptual and endpoint nodes: \texttt{Concept} and
+\texttt{API\_Endpoint} together account for 84.5\% of all nodes, while directly
+callable entities account for 2.8\%. Two relations, \texttt{EXPLAINS} and
+\texttt{REFERENCES}, carry 91.3\% of all edges. Both imbalances motivate design
+choices in Sections~\ref{sec:retriever} and~\ref{sec:training}.}
+\label{tab:taxonomy}
+\centering
+\footnotesize
+\begin{tabular}{lr@{\hskip 2em}lr}
+\toprule
+\textbf{Node type} & \textbf{Count} & \textbf{Edge type} & \textbf{Count}\\
+\midrule
+\texttt{Concept}        & 17{,}943 & \texttt{EXPLAINS}    & 27{,}090\\
+\texttt{API\_Endpoint}  & 2{,}747  & \texttt{REFERENCES}  & 16{,}710\\
+\texttt{CodeSnippet}    & 1{,}985  & \texttt{IMPLEMENTS}  & 2{,}343\\
+\texttt{API\_Parameter} & 1{,}119  & \texttt{HAS\_PARAM}  & 1{,}119\\
+\texttt{API\_Method}    & 271      & \texttt{CONTAINS}    & 637\\
+\texttt{API\_Function}  & 264      & \texttt{CALLS}       & 48\\
+\texttt{API\_Class}     & 142      & \texttt{REPLACES}    & 7\\
+\texttt{PyTorchConcept} & 7        & \texttt{RELATED\_TO} & 4\\
+\texttt{DeprecatedAPI}  & 7        &                      & \\
+\midrule
+\textbf{Total}          & \textbf{24{,}485} & \textbf{Total} & \textbf{47{,}958}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{System Architecture}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=5mm,
+  box/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,
+              minimum height=6mm,text width=25mm,inner sep=2pt},
+  data/.style={box,fill=blue!8},
+  proc/.style={box,fill=gray!12},
+  out/.style={box,fill=green!12},
+  ar/.style={-{Stealth[length=4pt]},thin}]
+\node[data] (docs) {PyTorch docs\\2{,}747 pages};
+\node[proc,below=of docs] (crawl) {BFS crawler\\4-phase extraction};
+\node[data,below=of crawl] (csv) {\texttt{nodes.csv} 24{,}485\\\texttt{edges.csv} 47{,}958};
+\node[proc,below=of csv] (feat) {Text encoder\\1024-D features};
+\node[proc,below=of feat] (hgt) {HGT encoder\\3 layers, 4 heads};
+\node[out,below=of hgt] (emb) {Embedding cache\\24{,}485 $\times$ 256};
+\draw[ar] (docs)--(crawl); \draw[ar] (crawl)--(csv);
+\draw[ar] (csv)--(feat);   \draw[ar] (feat)--(hgt);
+\draw[ar] (hgt)--(emb) node[midway,right,font=\tiny] {87 epochs};
+\end{tikzpicture}
+\caption{Offline construction. The crawler produces the CSV graph, which is
+encoded to 1024-dimensional text features and passed through three HGT layers
+trained by link prediction. The single output consumed at inference time is the
+embedding cache; the trained weights are not needed to use the system. Note that
+this pipeline runs once per documentation snapshot---there is no incremental
+update path, which Section~\ref{sec:limitations} identifies as a limitation.}
+\label{fig:offline}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=4.5mm,
+  box/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,
+              minimum height=6mm,text width=30mm,inner sep=2pt},
+  q/.style={box,fill=orange!15},
+  proc/.style={box,fill=gray!12},
+  out/.style={box,fill=green!12},
+  ar/.style={-{Stealth[length=4pt]},thin}]
+\node[q] (query) {User query};
+\node[proc,below=of query] (anchor) {\textcircled{1} Lexical anchors\\scan all 24{,}485 nodes};
+\node[proc,below=of anchor] (topo)  {\textcircled{2} Topological expansion\\cosine over 256-D};
+\node[proc,below=of topo]   (hop)   {\textcircled{3} Single-hop traversal\\\texttt{adj} $\cup$ \texttt{rev\_adj}};
+\node[proc,below=of hop]    (rank)  {\textcircled{4} Composite re-rank};
+\node[proc,below=of rank]   (prompt){Prompt builder\\callable vs.\ conceptual};
+\node[proc,below=of prompt] (llm)   {Local LLM\\\texttt{llama3.1:8b}};
+\node[out,below=of llm]     (val)   {Validation C0--C3, C5\\+ targeted repair};
+\draw[ar] (query)--(anchor)  node[midway,right,font=\tiny] {$k_{\text{seed}}{=}4$};
+\draw[ar] (anchor)--(topo);
+\draw[ar] (topo)--(hop);
+\draw[ar] (hop)--(rank);
+\draw[ar] (rank)--(prompt) node[midway,right,font=\tiny] {top-20 $\rightarrow$ top-5};
+\draw[ar] (prompt)--(llm);
+\draw[ar] (llm)--(val);
+\end{tikzpicture}
+\caption{Online retrieval and generation. Two properties are worth noting. The
+query is never embedded: the learned vectors encode graph position rather than
+natural language, so the graph must be entered through lexical anchors at
+stage~\textcircled{1} before the structural signal can be used at
+stage~\textcircled{2}. Second, only 5 of the 20 re-ranked nodes reach the
+prompt; this truncation is deliberate, as smaller models degrade when given
+loosely related symbols, but it makes ranking precision at $k{=}5$ the
+determining factor for downstream quality.}
+\label{fig:online}
+\end{figure}
+
+\subsection{Graph Data Layer}
+\texttt{CsvGraph} loads the graph into memory and builds forward and reverse
+adjacency lists over all 24{,}485 nodes and 47{,}958 edges, so single-hop
+expansion during retrieval requires no database round trip.
+
+\subsection{Heterogeneous GNN Encoder}
+Node embeddings are computed offline by \texttt{HeteroGraphEncoder}. Per-node-type
+input projections map the 1024-dimensional text features into a shared hidden
+space of width 256, followed by three HGT layers with four attention heads each.
+Node types with no incoming edges of a given relation are passed through
+residually, which prevents dead gradients. A Jumping Knowledge mechanism
+concatenates the input projection with all three layer outputs before a final
+per-type linear map to 256 dimensions, and the result is $L_2$-normalised.
+
+\subsection{Hybrid Retriever}
+\label{sec:retriever}
+The learned embeddings encode graph position, not language. There is no text
+encoder in the retrieval path, and consequently a query cannot be embedded and
+compared to nodes directly. Retrieval therefore enters the graph lexically and
+only then exploits structure, in four phases:
+
+\begin{enumerate}
+  \item \textbf{Lexical anchor discovery.} Token overlap is computed against
+        every node over its label, name and documentation URL; the
+        $k_{\text{seed}}=4$ highest-scoring nodes become anchors.
+  \item \textbf{Topological expansion.} The mean anchor vector is scored by
+        cosine similarity against all 24{,}485 embeddings, returning the 20
+        structurally nearest nodes. This step reaches APIs that share
+        \emph{edges} with the anchors while sharing no tokens with the query.
+  \item \textbf{Single-hop traversal.} Forward and reverse adjacency are walked
+        from the anchors.
+  \item \textbf{Composite re-ranking.} Equation~\ref{eq:rank} combines the
+        signals.
+\end{enumerate}
+
+\begin{equation}
+S(v) = \alpha S_{\text{gnn}}(v) + \beta S_{\text{lex}}(v)
+     + \gamma S_{\text{deg}}(v) + S_{\text{type}}(v)
+\label{eq:rank}
+\end{equation}
+
+with $\alpha=1.0$, $\beta=2.0$ and $\gamma=0.05$ on degree capped at 20.
+$S_{\text{type}}$ is a prior of $+1.0$ for callable entities
+(\texttt{API\_Class}, \texttt{API\_Function}, \texttt{API\_Method}), $+0.3$ for
+\texttt{PyTorchConcept}, $+0.5$ for any node carrying a symbol name, and $-0.5$
+for bare documentation endpoints. The type prior is necessary because 84.5\% of
+the graph is conceptual or endpoint material (Table~\ref{tab:taxonomy}), and
+without it retrieval is dominated by prose pages.
+
+\subsection{Prompt Construction}
+Retrieved nodes are partitioned into callable API entities and read-only
+conceptual context, and the prompt states explicitly that the latter must not be
+imported. Only the five highest-ranked nodes are included: an 8B model presented
+with 20 loosely related symbols begins importing documentation page titles.
+Fully qualified names such as \texttt{torch.nn.Module} are recovered from the
+\texttt{display\_name} field of the embedding cache, which enriches 1{,}802
+nodes whose CSV names are unqualified stubs.
+
+\subsection{Local Language Model Backend}
+Generation uses a local Ollama deployment with \texttt{llama3.1:8b}. This choice
+is deliberate: the entire system runs on commodity academic hardware without
+multiple GPUs, which makes the results reproducible.
+
+\section{Active Validation and Repair}
+
+\subsection{Staged Validation Checks}
+Generated code passes through five automated checks. The numbering is historical
+and contains no C4.
+
+\begin{itemize}
+  \item \textbf{C0 — Static resolution.} The snippet is parsed to an AST, every
+        \texttt{import} is resolved via \texttt{importlib.util.find\_spec}, and
+        every loaded name must be imported, bound within the snippet, or a
+        builtin.
+  \item \textbf{C1 — Device guard.} Code referencing CUDA must be guarded by
+        \texttt{torch.cuda.is\_available()}.
+  \item \textbf{C2 — Hardware alignment.} When the declared target hardware
+        implies a GPU, the code must move work onto the device.
+  \item \textbf{C3 — Runtime availability.} \texttt{torch} must be importable in
+        the executing environment.
+  \item \textbf{C5 — Compile probe.} An explicit
+        \texttt{torch.\_dynamo.graph\_break()} fails immediately. Calls to
+        \texttt{.item()} and \texttt{print()} are rejected only when they occur
+        inside a region actually passed to \texttt{torch.compile}, resolved from
+        the AST. The snippet is then executed in a subprocess with
+        \texttt{torch.compile} forced to the eager backend under
+        \texttt{TORCH\_LOGS=graph\_breaks}, failing on a logged graph break, a
+        runtime exception, or a non-zero exit status.
+\end{itemize}
+
+Each check returns pass (1.0), skip (0.5) or fail (0.0), and $S_{\text{validity}}$
+is their mean. Failures attributable to the host toolchain rather than the code
+under test---for example a missing C++ compiler on macOS---are recorded as skips,
+so that a skip is never silently credited as a pass.
+
+\subsection{Self-Healing Repair Loop}
+Targeted repairs are implemented per check: import injection for C0, device
+guard insertion and \texttt{.cuda()} rewriting for C1, GPU path promotion for
+C2, and graph-break removal for C5. The loop re-validates after each repair, up
+to three iterations. The repair loop is \emph{not} exercised in the results
+reported here; all figures reflect raw first-pass output.
+
+\section{Method Details}
+
+\subsection{Heterogeneous Graph Transformer}
+The encoder follows the HGT formulation~\cite{hgt}. For target node $v$ of type
+$\phi(v)$ and source $s$ connected by edge type $\tau$:
+
+\begin{equation}
+\alpha(s,\tau,v) = \mathrm{Softmax}_s\!\left(
+\frac{(h_s W^K_{\phi(s)})^{\top} W_\tau (h_v W^Q_{\phi(v)})}{\sqrt{d}}\right)
+\label{eq:hgt}
+\end{equation}
+
+where $W^K_{\phi(s)}$ and $W^Q_{\phi(v)}$ are type-specific key and query
+matrices, $W_\tau$ is the relation-specific attention matrix, and $d$ is the
+per-head dimension.
+
+\subsection{Link Prediction Objective}
+\label{sec:training}
+A low-rank bilinear decoder scores a directed edge under relation $r$:
+
+\begin{equation}
+p(u \xrightarrow{r} v) = \sigma\!\left((h_u U_r)^{\top}(h_v V_r)\right)
+\label{eq:decoder}
+\end{equation}
+
+with $U_r, V_r \in \mathbb{R}^{d\times\rho}$ and $\rho = 32$. The factored form
+matters because relations are severely imbalanced: \texttt{CALLS} has 48 edges
+in total, and a full bilinear head would be over-parameterised for it. Training
+minimises binary cross-entropy over positive edges and degree-weighted hard
+negatives filtered against true positives, with gradients clipped at
+$\|g\|\le 2.0$.
+
+Supervision is isolated to semantic relations---\texttt{CONTAINS},
+\texttt{IMPLEMENTS}, \texttt{HAS\_PARAM} and \texttt{CALLS}. \texttt{EXPLAINS}
+and \texttt{REFERENCES}, which together carry 91.3\% of all edges, participate
+in message passing but never in the loss, so the model is not rewarded for
+learning that one documentation page mentions another.
+
+\subsection{Evaluation Score}
+Retrieval, grounding and validity are combined as:
+
+\begin{equation}
+S_{\text{final}} = w_r S_{\text{retrieval}}
++ w_g\left(\tfrac{1}{2}S_{\text{grounding}} + \tfrac{1}{2}S_{\text{validity}}\right)
+\label{eq:final}
+\end{equation}
+
+with $w_r = 0.4$, $w_g = 0.6$. \emph{The same formula is applied to every
+system.} A system without a retriever scores $S_{\text{retrieval}} = 0$ by
+construction and can therefore not exceed 0.6; because this makes
+$S_{\text{final}}$ unsuitable for comparing generated code across systems, we
+additionally report
+
+\begin{equation}
+S_{\text{gen}} = \tfrac{1}{2}S_{\text{grounding}} + \tfrac{1}{2}S_{\text{validity}}
+\label{eq:gen}
+\end{equation}
+
+which every system earns on identical terms. Comparisons of generated code
+quality are made on $S_{\text{gen}}$.
+
+\section{Experimental Design}
+
+\subsection{Systems Under Evaluation}
+Three systems are compared under one grader:
+\begin{enumerate}
+  \item \textbf{Standalone LLM} --- the model with no retrieval context.
+  \item \textbf{Lexical RAG} --- the same model given context from a keyword-only
+        retriever performing two-hop expansion with distance and degree
+        weighting, but no GNN signal.
+  \item \textbf{Graph-RAG (ours)} --- the full system of
+        Section~\ref{sec:retriever}.
+\end{enumerate}
+Because the first and third differ only in the presence of graph context, and
+the second and third differ only in the presence of the learned structural
+signal, the pair of contrasts isolates each component.
+
+\subsection{Query Benchmark and Ground Truth}
+The benchmark comprises 50 PyTorch~2.x generation prompts spanning compilation,
+mixed precision, distributed training, export, profiling, custom autograd and
+data loading. Each query is annotated with the API symbols a competent PyTorch
+developer would expect, and tagged by scope: \emph{core} (45 queries) where the
+answer lies within the crawled corpus, \emph{external} (3) where the correct
+answer is in \texttt{torchvision}, \texttt{torchmetrics} or PyTorch Lightning and
+therefore cannot be in the graph, and \emph{no\_single\_api} (2) where the task
+is control flow rather than a specific symbol. Retrieval metrics are computed
+over core queries only.
+
+\subsection{Metrics and Protocol}
+Retrieval is measured by Recall@5, Recall@20, mean reciprocal rank and nDCG@10
+against the annotated symbols. We additionally report \emph{graph coverage}: the
+fraction of expected symbols present anywhere in the corpus, which upper-bounds
+achievable recall and separates ranking failures from corpus gaps. Code quality
+is measured by grounding, the five-stage validity score, compilation success
+(the snippet parses and all imports resolve) and execution success (the snippet
+runs to completion in a subprocess).
+
+Because generation is sampled, each query is repeated and all means carry
+percentile bootstrap 95\% confidence intervals over 10{,}000 resamples. Each
+baseline is compared against Graph-RAG by a two-sided paired bootstrap and a
+Wilcoxon signed-rank test over per-query means.
+
+\section{Results and Analysis}
+
+\subsection{Link Prediction}
+Table~\ref{tab:gnn} reports the encoder at its best validation epoch. The
+headline ROC AUC of 0.668 conceals a wide spread across relations, and the
+ranking-sensitive metrics are considerably weaker than the classification
+metrics: overall MRR is 0.085 and Hits@1 is 0.046. Containment structure is
+learned well, whereas both \texttt{HAS\_PARAM} relations sit near chance with
+Hits@5 of exactly zero. The perfect score on
+\texttt{CodeSnippet}$\rightarrow$\texttt{CALLS}$\rightarrow$\texttt{API\_Function}
+rests on four positive examples and is flagged as insufficient data; it should
+be disregarded. The practical consequence is that retrieval quality is carried
+by containment edges and lexical anchoring rather than by the learned scorer as
+a whole, and parameter-level retrieval is not yet usable.
+
+\begin{table}[t]
+\caption{Link prediction at the best validation epoch of 87. Relations are
+ordered by AUC. The gap between the classification metrics (AUC, accuracy) and
+the ranking metrics (MRR 0.085, Hits@1 0.046) is the important reading: the
+model separates positive from negative edges better than it ranks the correct
+target first, which is what retrieval actually requires.}
+\label{tab:gnn}
+\centering
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Relation} & \textbf{ROC AUC} & \textbf{Acc.} & \textbf{Pos.}\\
+\midrule
+\texttt{API\_Endpoint}$\to$\texttt{CONTAINS}$\to$\texttt{API\_Function} & 1.000 & 1.000 & 22\\
+\texttt{API\_Class}$\to$\texttt{CONTAINS}$\to$\texttt{API\_Method}      & 0.863 & 0.833 & 27\\
+\texttt{API\_Endpoint}$\to$\texttt{CONTAINS}$\to$\texttt{API\_Class}    & 0.811 & 0.857 & 14\\
+\texttt{API\_Endpoint}$\to$\texttt{IMPLEMENTS}$\to$\texttt{CodeSnippet} & 0.672 & 0.650 & 234\\
+\texttt{API\_Method}$\to$\texttt{HAS\_PARAM}$\to$\texttt{API\_Parameter}& 0.541 & 0.698 & 48\\
+\texttt{API\_Function}$\to$\texttt{HAS\_PARAM}$\to$\texttt{API\_Parameter}&0.523& 0.683 & 63\\
+\midrule
+\textbf{Overall (validation)} & \textbf{0.668} & \textbf{0.701} & ---\\
+Overall (held-out test)       & 0.657 & 0.672 & ---\\
+\midrule
+\multicolumn{4}{l}{\footnotesize Overall MRR 0.085 \quad Hits@1 0.046 \quad Hits@10 0.143}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Retrieval}
+Table~\ref{tab:retrieval} compares the two retrievers over the 45 core queries.
+The structural signal produces a substantial and statistically significant
+improvement on every metric: Recall@5 rises from 0.078 to 0.278, a factor of
+3.6, and MRR from 0.106 to 0.264.
+
+The graph coverage row is the more informative diagnostic. 88.9\% of the
+expected symbols are present in the corpus in some form, yet only 38.5\% are
+recovered within the top 20. The deficit is therefore a ranking failure rather
+than a corpus gap, and the mechanism is identifiable: because documentation URLs
+contribute to the lexical term of Equation~\ref{eq:rank}, a documentation page
+whose URL matches two query tokens earns $+4.0$, exceeding the $+1.0$ prior
+given to callable entities. Only 41.6\% of the five prompt slots consequently
+hold a callable API. Correcting the weighting of URL evidence is the most direct
+avenue to improved retrieval and is the first item of future work.
+
+\begin{table}[t]
+\caption{Retrieval over 45 core-scope queries, with 95\% bootstrap confidence
+intervals. Graph-RAG improves every metric significantly. The final row is the
+ceiling: since 88.9\% of expected symbols exist in the corpus but only 38.5\%
+are retrieved at $k{=}20$, the shortfall is attributable to ranking rather than
+coverage.}
+\label{tab:retrieval}
+\centering
+\footnotesize
+\begin{tabular}{lcc}
+\toprule
+\textbf{Metric} & \textbf{Lexical RAG} & \textbf{Graph-RAG (ours)}\\
+\midrule
+Recall@5   & 0.078 [0.02, 0.14] & \textbf{0.278} [0.18, 0.39]\\
+Recall@20  & 0.100 [0.04, 0.17] & \textbf{0.385} [0.27, 0.50]\\
+MRR        & 0.106 [0.04, 0.19] & \textbf{0.264} [0.16, 0.38]\\
+nDCG@10    & 0.268 [0.08, 0.50] & \textbf{0.421} [0.22, 0.66]\\
+\midrule
+Callable share of top-5 & 0.387 [0.34, 0.44] & 0.416 [0.31, 0.53]\\
+Graph coverage (ceiling)& \multicolumn{2}{c}{0.889 [0.80, 0.97]}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Significance of the Graph-RAG improvement over Lexical RAG, paired over
+45 per-query means. Both tests agree that the Recall@5 and MRR gains are
+significant at $p<0.01$. The nDCG@10 bootstrap does not reach the 0.05 threshold
+while the signed-rank test does, which is consistent with a consistent but
+modest per-query shift rather than a few large wins.}
+\label{tab:significance}
+\centering
+\footnotesize
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Metric} & \textbf{Lexical} & \textbf{Ours} & \textbf{Bootstrap $p$} & \textbf{Wilcoxon $p$}\\
+\midrule
+Recall@5 & 0.078 & 0.278 & $<0.001$ & 0.0015\\
+MRR      & 0.106 & 0.264 & 0.0016   & 0.0014\\
+nDCG@10  & 0.268 & 0.421 & 0.0612   & 0.0071\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Generation}
+\TODO{Pending: run \texttt{python benchmark/evaluate.py -{}-samples 3
+-{}-allow-exec} with Ollama serving, then populate the table below with
+grounding, validity, compilation success, execution success and $S_{\text{gen}}$
+for all three systems, together with paired significance against Graph-RAG.
+Report $S_{\text{gen}}$ as the primary comparison and $S_{\text{final}}$
+secondarily, noting the structural zero on $S_{\text{retrieval}}$ for the
+standalone system.}
+
+\section{Discussion}
+
+\subsection{Typed Edges and Version Constraints}
+The graph encodes deprecation explicitly through \texttt{DeprecatedAPI} nodes
+and \texttt{REPLACES} edges, which makes version-constraint enforcement
+\emph{expressible} in a way that flat-text retrieval cannot support. We are
+careful not to overstate what is currently realised: the retriever does not at
+present treat \texttt{REPLACES} differently from any other relation during
+single-hop expansion, and with 7 such edges out of 47{,}958 the corpus could not
+support a meaningful evaluation of deprecation-aware traversal even if it were
+implemented. Promoting successors of retrieved deprecated nodes is a small
+change to the expansion step, but establishing that it helps requires
+substantially denser deprecation annotation. We therefore present the typed
+schema as enabling infrastructure and defer the mechanism itself to future work.
+
+\subsection{Display Name Enrichment}
+Graph nodes are frequently stored under unqualified names such as
+\texttt{Module}, while the generator requires \texttt{torch.nn.Module} to emit a
+correct import. Fully qualified names captured at crawl time are stored in the
+embedding cache and merged into the in-memory graph at load, enriching 1{,}802
+nodes. This is a small engineering detail with a disproportionate effect on
+whether generated imports resolve.
+
+\subsection{Limitations}
+\label{sec:limitations}
+
+\textbf{No text encoder.} Queries reach the graph only by keyword matching
+against node names and documentation URLs. A query phrased entirely in synonyms
+of its target API cannot retrieve it. This is the principal limitation of the
+design and the largest single opportunity for improvement.
+
+\textbf{Ranking rather than coverage.} Recall@5 is 0.278 against a coverage
+ceiling of 0.889. As analysed above, documentation URLs are over-weighted
+relative to callable entities, and only 41.6\% of prompt slots carry an
+importable symbol.
+
+\textbf{Fixed documentation snapshot.} The graph is a static crawl. New or
+renamed APIs require a complete re-crawl, re-encoding and re-training; no
+incremental update path exists. The system cannot serve a PyTorch version other
+than the one crawled---a genuine tension with the version-drift motivation, since
+the system is itself subject to drift.
+
+\textbf{Link prediction quality.} MRR of 0.085 and Hits@1 of 0.046 indicate the
+learned scorer ranks poorly even where it classifies acceptably; both
+\texttt{HAS\_PARAM} relations are near chance, so parameter-level retrieval
+should not be relied upon.
+
+\textbf{Scalability.} Retrieval performs a linear scan of all 24{,}485 nodes per
+query together with a dense $24{,}485 \times 256$ matrix-vector product, and the
+graph is held entirely in memory (approximately 2\,s startup, 20\,ms per query).
+This is adequate at present scale but has no index and is linear in corpus size;
+a multi-framework graph an order of magnitude larger would require approximate
+nearest-neighbour search and a partitioned store. Training required a GPU;
+inference does not.
+
+\textbf{Benchmark scale and annotation.} Fifty queries with single-annotator
+ground truth. Expected-symbol annotation involves judgement where several APIs
+would be acceptable, and inter-annotator agreement has not been measured.
+Generation results depend on a sampled 8B model and vary between runs; reported
+means carry bootstrap intervals over repeated samples.
+
+\textbf{Metrics not reported.} CodeBLEU requires reference implementations,
+which do not exist for these open-ended prompts; we report execution success
+instead, which we consider a stronger signal of correctness for generation
+tasks. Human evaluation has not been conducted.
+
+\section{Conclusion}
+
+We presented Structural Coder, which combines a heterogeneous PyTorch~2.x
+knowledge graph of 24{,}485 nodes and 47{,}958 typed edges, an HGT encoder
+trained under supervision isolation, hybrid lexical-topological retrieval, and a
+five-stage executable validation suite. On a 50-query benchmark with annotated
+expected symbols, the structural signal improves Recall@5 by a factor of 3.6 and
+MRR by a factor of 2.5 over keyword-only retrieval, significant under two paired
+tests. We also quantify where the system falls short: retrieval recovers 38.5\%
+of expected symbols at $k{=}20$ against a corpus ceiling of 88.9\%, and the
+learned scorer ranks far less well than its AUC suggests.
+
+Future work follows directly from these measurements. Reducing the weight of
+documentation URLs in the ranking function addresses the largest identified
+failure mode. Adding a text encoder aligned to the structural space would remove
+the dependence on lexical anchoring. Denser deprecation annotation would make
+the \texttt{REPLACES} mechanism evaluable. Finally, incremental graph updates
+would allow the system to track PyTorch releases rather than requiring a full
+rebuild.
+
+\begin{thebibliography}{11}
+\bibitem{graphcoder} X. Liu \emph{et al.}, ``GraphCoder: Enhancing repository-level code completion via code context graph-based retrieval and language model,'' 2024.
+\bibitem{chen} K. Chen \emph{et al.}, ``Reliable Graph-RAG for codebases: AST-derived graphs vs LLM-extracted knowledge graphs,'' 2026.
+\bibitem{cgm} T. Wang \emph{et al.}, ``Code Graph Model (CGM): A graph-integrated large language model for repository-level software engineering tasks,'' 2025.
+\bibitem{localglobal} E. Edge \emph{et al.}, ``From local to global: A Graph RAG approach to query-focused summarization,'' 2025.
+\bibitem{gretriever} H. He \emph{et al.}, ``G-Retriever: Retrieval-augmented generation for textual graph understanding and question answering,'' 2024.
+\bibitem{phan} H. Phan \emph{et al.}, ``Embedding API dependency graph for neural code generation,'' in \emph{Proc. ICSE}, 2021.
+\bibitem{survey} Y. Zhang \emph{et al.}, ``A survey of graph retrieval-augmented generation,'' 2025.
+\bibitem{tog2} X. Ma \emph{et al.}, ``Think-on-Graph 2.0: Hybrid graph reasoning for language models,'' 2025.
+\bibitem{inline} Z. Hu \emph{et al.}, ``In line with context: Repository-level code context modeling,'' 2026.
+\bibitem{pytorchdocs} PyTorch Foundation, ``PyTorch 2.x documentation,'' 2026. [Online]. Available: \url{https://docs.pytorch.org}
+\bibitem{hgt} Z. Hu, Y. Dong, K. Wang, and Y. Sun, ``Heterogeneous Graph Transformer,'' in \emph{Proc. WWW}, 2020, pp. 2704--2710.
+\end{thebibliography}
+
+\end{document}
