@@ -36,3 +36,6 @@ Thumbs.db
 
 # Cached upstream artifacts
 benchmark/outputs/objects.inv
+# Regenerable via benchmark/merge_inventory.py
+data/nodes_v2.csv
+data/edges_v2.csv
