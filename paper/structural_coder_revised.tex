@@ -606,6 +606,49 @@ nDCG@10  & 0.268 & 0.421 & 0.0612   & 0.0071\\
 \end{tabular}
 \end{table}
 
+\subsection{Ablating the Lexical Channel}
+\label{sec:urlablation}
+Equation~\ref{eq:rank} scores a token match in a node's documentation URL as
+strongly as one in its symbol name. Since only 41.8\% of the five prompt slots
+carry a callable entity under this setting, downweighting URL evidence appears an
+obvious improvement. Table~\ref{tab:urlsweep} shows that it is not.
+
+Reducing the URL weight does raise the callable share sharply, from 0.418 to
+0.747, but retrieval degrades with it: Recall@5 falls from 0.278 to 0.122 and the
+advantage over lexical retrieval ceases to be significant ($p=0.19$). Retrieval
+quality is flat above a weight of 2.0 while callable share declines steeply, so
+the default sits at the knee of the trade-off.
+
+The explanation is corpus composition. Only 677 of the 24{,}485 nodes are
+callable entities (Table~\ref{tab:taxonomy}); most expected symbols are
+reachable only through the documentation pages that describe them. Preferring
+callable nodes discards the coverage that makes retrieval work. This is a
+limitation of the corpus rather than of the ranking function, and it indicates
+that denser extraction of callable entities---not re-weighting---is the
+productive direction.
+
+\begin{table}[t]
+\caption{Weight given to a documentation-URL token match, swept over the 45
+core-scope queries. Callable share and retrieval quality trade off directly
+against one another. The default of 2.0 sits where retrieval saturates; lower
+values buy a cleaner prompt at a cost in recall that eliminates the advantage
+over keyword-only retrieval.}
+\label{tab:urlsweep}
+\centering\footnotesize
+\begin{tabular}{cccccc}
+\toprule
+$w_{\text{url}}$ & Recall@5 & Recall@20 & MRR & nDCG@10 & Callable\\
+\midrule
+0.5 & 0.122 & 0.196 & 0.153 & 0.255 & 0.747\\
+1.0 & 0.144 & 0.296 & 0.186 & 0.290 & 0.724\\
+1.5 & 0.222 & 0.285 & 0.210 & 0.355 & 0.596\\
+\textbf{2.0} & \textbf{0.278} & \textbf{0.385} & \textbf{0.264} & \textbf{0.421} & \textbf{0.418}\\
+2.5 & 0.289 & 0.396 & 0.274 & 0.446 & 0.200\\
+3.0 & 0.278 & 0.396 & 0.272 & 0.440 & 0.173\\
+\bottomrule
+\end{tabular}
+\end{table}
+
 \subsection{Generation}
 \label{sec:generation}
 Table~\ref{tab:generation} reports code quality over all 50 queries, and
@@ -707,10 +750,12 @@ against node names and documentation URLs. A query phrased entirely in synonyms
 of its target API cannot retrieve it. This is the principal limitation of the
 design and the largest single opportunity for improvement.
 
-\textbf{Ranking rather than coverage.} Recall@5 is 0.278 against a coverage
-ceiling of 0.889. As analysed above, documentation URLs are over-weighted
-relative to callable entities, and only 41.6\% of prompt slots carry an
-importable symbol.
+\textbf{Sparse callable coverage.} Recall@5 is 0.278 against a ceiling of
+0.889, and only 41.8\% of prompt slots carry an importable symbol. Section
+\ref{sec:urlablation} shows these cannot be improved together by re-weighting:
+the corpus contains only 677 callable entities, so retrieval depends on
+documentation pages for most of its coverage. Extracting callable entities more
+densely from the same pages is the necessary fix.
 
 \textbf{Fixed documentation snapshot.} The graph is a static crawl. New or
 renamed APIs require a complete re-crawl, re-encoding and re-training; no
@@ -765,9 +810,9 @@ version-correct synthesis, not a solution to it, and evaluations reporting only
 parse-level or compilation-level success will overstate what retrieval
 contributes.
 
-Future work follows from the measurements. On the retrieval side, reducing the
-weight of documentation URLs in the ranking function addresses the largest
-identified failure mode, and a text encoder aligned to the structural space would
+Future work follows from the measurements. On the retrieval side, denser extraction of
+callable API entities from the crawled pages addresses the coverage limit that
+Section~\ref{sec:urlablation} identifies, and a text encoder aligned to the structural space would
 remove the dependence on lexical anchoring. On the generation side---now the
 binding constraint---the priority is carrying signatures and argument constraints
 into the prompt alongside symbol names, and exercising the repair loop against
