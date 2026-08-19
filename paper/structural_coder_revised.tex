@@ -24,8 +24,8 @@
 
 \begin{document}
 
-\title{Structural Retrieval for PyTorch~2.x API Grounding:\\
-What a Heterogeneous GNN Buys, and What It Does Not}
+\title{Structural Context Awareness for PyTorch~2.x Code Synthesis\\
+Through Graph Retrieval Augmented Generation}
 \author{\IEEEauthorblockN{Amitesh Sinha, Rahul Anand, and Mohit}}
 \maketitle
 
@@ -89,9 +89,11 @@ compile-safe formulation is required.
 
 This paper presents Structural Coder, which represents the PyTorch~2.x API as a
 typed knowledge graph and applies a graph neural network to retrieval over it.
-We find that this substantially improves \emph{retrieval}, and---contrary to our
-initial expectation---does not improve the correctness of the code ultimately
-generated from it. Both results are reported.
+We find that this substantially improves \emph{retrieval}, and that the
+improvement attenuates sharply downstream: generated code is better than without
+retrieval, but by a far smaller margin than the retrieval gain would suggest, and
+not reliably better than keyword-only retrieval achieves. Both results are
+reported.
 The central claim is that useful code generation requires \emph{structurally
 coherent} context---the correct APIs together with their relationships---rather
 than topically similar text. Figures~\ref{fig:offline} and~\ref{fig:online}
