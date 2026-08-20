@@ -57,6 +57,12 @@ class GraphRAGRetriever:
     # Semantic anchors added alongside the lexical ones in phase 1.
     SEMANTIC_SEEDS = 4
 
+    # Fuse channels by reciprocal rank instead of by weighted sum. RRF is scale
+    # free, so channels with incomparable score distributions (cosine, token
+    # counts, degree) combine without hand-tuned weights.
+    USE_RRF = False
+    RRF_K = 60.0
+
     def __init__(
         self,
         graph: CsvGraph,
@@ -168,7 +174,8 @@ class GraphRAGRetriever:
 
         # --- Phase 3: Hybrid rank + select ---
         # Ranks all context combining Text Matches + Structural Proximity
-        ranked = self._hybrid_rank(query_tokens, collected_nids, gnn_scores, text_scores)
+        rank_fn = self._rrf_rank if self.USE_RRF else self._hybrid_rank
+        ranked = rank_fn(query_tokens, collected_nids, gnn_scores, text_scores)
         selected_ids = [nid for nid, _ in ranked[:max(1, top_k)]]
         selected_nodes = [self.graph.nodes[nid] for nid in selected_ids if nid in self.graph.nodes]
 
@@ -228,6 +235,42 @@ class GraphRAGRetriever:
             ranked.append((nid, score))
 
         ranked.sort(key=lambda x: x[1], reverse=True)
+        return ranked
+
+    def _rrf_rank(self, query_tokens: set[str], node_ids: set[int],
+                  gnn_scores: torch.Tensor,
+                  text_scores: torch.Tensor | None) -> list[tuple[int, float]]:
+        """Reciprocal rank fusion over the retrieval channels."""
+        ids = [n for n in node_ids if n in self.graph.nodes]
+        if not ids:
+            return []
+
+        channels: list[list[float]] = []
+        channels.append([self._lexical_score(query_tokens, self.graph.nodes[n]) for n in ids])
+        channels.append([float(gnn_scores[self.id_to_index[n]]) if n in self.id_to_index else 0.0
+                         for n in ids])
+        channels.append([float(len(self.graph.adj.get(n, [])) + len(self.graph.rev_adj.get(n, [])))
+                         for n in ids])
+        if text_scores is not None:
+            channels.append([float(text_scores[self.text_id_to_index[n]])
+                             if n in self.text_id_to_index else 0.0 for n in ids])
+
+        fused = [0.0] * len(ids)
+        for values in channels:
+            order = sorted(range(len(ids)), key=lambda i: values[i], reverse=True)
+            for rank, i in enumerate(order, start=1):
+                fused[i] += 1.0 / (self.RRF_K + rank)
+
+        # The type prior stays additive: it encodes a preference over node kinds
+        # rather than a ranking channel, and has no meaningful rank of its own.
+        for i, n in enumerate(ids):
+            lbl = (self.graph.nodes[n].label or "").lower()
+            if lbl in ("api_class", "api_function", "api_method"):
+                fused[i] += 1.0 / self.RRF_K
+            elif lbl == "api_endpoint":
+                fused[i] -= 0.5 / self.RRF_K
+
+        ranked = sorted(zip(ids, fused), key=lambda x: x[1], reverse=True)
         return ranked
 
 
