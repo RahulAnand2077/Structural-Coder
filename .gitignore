@@ -33,3 +33,8 @@ Thumbs.db
 
 # Jupyter checkpoints
 .ipynb_checkpoints/
+
+# Regenerable via benchmark/merge_inventory.py
+data/nodes_v2.csv
+data/edges_v2.csv
+benchmark/outputs/objects.inv

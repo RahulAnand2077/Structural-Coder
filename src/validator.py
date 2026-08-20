@@ -285,15 +285,15 @@ class ActiveValidator:
         if importlib.util.find_spec("torch") is None:
             return Check("C5", False, "torch unavailable, cannot verify compile behavior", status="fail")
 
-        risky_patterns = [
-            r"torch\._dynamo\.graph_break\s*\(",
-            r"\.item\s*\(",
-            r"print\s*\(",
-            r"data-dependent",
-        ]
-        for pattern in risky_patterns:
-            if re.search(pattern, code, flags=re.IGNORECASE):
-                return Check("C5", False, f"Potential graph-break pattern detected: {pattern}", status="fail")
+        # An explicit graph_break() call is unambiguous wherever it appears.
+        if re.search(r"torch\._dynamo\.graph_break\s*\(", code):
+            return Check("C5", False, "Explicit torch._dynamo.graph_break() call", status="fail")
+
+        # .item() and print() only break the graph *inside* a compiled region;
+        # scanning the whole file rejects correct programs that merely print.
+        scoped = self._graph_break_patterns_in_compiled_scope(code)
+        if scoped:
+            return Check("C5", False, f"Graph-break pattern inside compiled scope: {scoped}", status="fail")
 
         # Probe-only override: keep torch.compile semantics while avoiding host C++ toolchain dependence.
         probe_prelude = (
@@ -370,6 +370,60 @@ class ActiveValidator:
             except OSError:
                 pass
 
+    _SCOPED_BREAK_PATTERNS = (
+        (r"\.item\s*\(", ".item()"),
+        (r"\bprint\s*\(", "print()"),
+    )
+
+    @classmethod
+    def _graph_break_patterns_in_compiled_scope(cls, code: str) -> str:
+        """Report graph-break patterns occurring inside compiled functions/classes.
+
+        Only definitions actually handed to torch.compile are inspected. If no
+        compile target can be resolved statically, returns "" and lets the
+        runtime TORCH_LOGS probe be the authority.
+        """
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return ""
+
+        targets = cls._compile_target_names(tree)
+        if not targets:
+            return ""
+
+        hits: set[str] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if node.name not in targets:
+                continue
+            segment = ast.unparse(node)
+            for pattern, label in cls._SCOPED_BREAK_PATTERNS:
+                if re.search(pattern, segment):
+                    hits.add(f"{label} in {node.name}")
+        return ", ".join(sorted(hits))
+
+    @staticmethod
+    def _compile_target_names(tree: ast.AST) -> set[str]:
+        """Names of functions/classes passed to torch.compile, by decorator or call."""
+        targets: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in node.decorator_list:
+                    func = dec.func if isinstance(dec, ast.Call) else dec
+                    if isinstance(func, ast.Attribute) and func.attr == "compile":
+                        targets.add(node.name)
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Attribute) and func.attr == "compile" and node.args:
+                    arg = node.args[0]
+                    if isinstance(arg, ast.Name):
+                        targets.add(arg.id)
+                    elif isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name):
+                        targets.add(arg.func.id)
+        return targets
+
     @staticmethod
     def _has_compile_claim(code: str) -> bool:
         lowered = code.lower()
@@ -413,11 +467,36 @@ class ActiveValidator:
                     return True
         return False
 
-    @staticmethod
-    def _find_unresolved_names(tree: ast.AST) -> set[str]:
-        builtins_set = set(dir(builtins))
+    # Names Python injects at module scope that are absent from dir(builtins).
+    _IMPLICIT_MODULE_NAMES = frozenset({
+        "__name__", "__file__", "__doc__", "__package__",
+        "__spec__", "__loader__", "__builtins__", "__debug__",
+    })
+
+    @classmethod
+    def _find_unresolved_names(cls, tree: ast.AST) -> set[str]:
+        builtins_set = set(dir(builtins)) | cls._IMPLICIT_MODULE_NAMES
         defined: set[str] = set()
         unresolved: set[str] = set()
+
+        def bind(target: ast.AST | None) -> None:
+            """Record every name bound by an assignment, loop, with or except target."""
+            if isinstance(target, ast.Name):
+                defined.add(target.id)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    bind(elt)
+            elif isinstance(target, ast.Starred):
+                bind(target.value)
+            # Attribute/Subscript targets (self.x = ..., d[k] = ...) bind no new name.
+
+        def bind_args(args: ast.arguments) -> None:
+            for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                defined.add(arg.arg)
+            if args.vararg:
+                defined.add(args.vararg.arg)
+            if args.kwarg:
+                defined.add(args.kwarg.arg)
 
         class DefCollector(ast.NodeVisitor):
             def visit_Import(self, node: ast.Import) -> None:
@@ -426,24 +505,19 @@ class ActiveValidator:
 
             def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
                 for alias in node.names:
-                    if alias.name == "*":
-                        continue
-                    defined.add(alias.asname or alias.name)
+                    if alias.name != "*":
+                        defined.add(alias.asname or alias.name)
 
-            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            def visit_FunctionDef(self, node) -> None:
                 defined.add(node.name)
-                for arg in node.args.args:
-                    defined.add(arg.arg)
-                for arg in node.args.kwonlyargs:
-                    defined.add(arg.arg)
-                if node.args.vararg:
-                    defined.add(node.args.vararg.arg)
-                if node.args.kwarg:
-                    defined.add(node.args.kwarg.arg)
+                bind_args(node.args)
                 self.generic_visit(node)
 
-            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                self.visit_FunctionDef(node)  # type: ignore[arg-type]
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Lambda(self, node: ast.Lambda) -> None:
+                bind_args(node.args)
+                self.generic_visit(node)
 
             def visit_ClassDef(self, node: ast.ClassDef) -> None:
                 defined.add(node.name)
@@ -451,24 +525,62 @@ class ActiveValidator:
 
             def visit_Assign(self, node: ast.Assign) -> None:
                 for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
-                        defined.add(tgt.id)
+                    bind(tgt)
                 self.generic_visit(node)
 
             def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-                if isinstance(node.target, ast.Name):
-                    defined.add(node.target.id)
+                bind(node.target)
                 self.generic_visit(node)
 
-            def visit_For(self, node: ast.For) -> None:
-                if isinstance(node.target, ast.Name):
-                    defined.add(node.target.id)
+            def visit_AugAssign(self, node: ast.AugAssign) -> None:
+                bind(node.target)
                 self.generic_visit(node)
 
-            def visit_With(self, node: ast.With) -> None:
+            def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+                bind(node.target)
+                self.generic_visit(node)
+
+            def visit_For(self, node) -> None:
+                bind(node.target)
+                self.generic_visit(node)
+
+            visit_AsyncFor = visit_For
+
+            def visit_With(self, node) -> None:
                 for item in node.items:
-                    if isinstance(item.optional_vars, ast.Name):
-                        defined.add(item.optional_vars.id)
+                    bind(item.optional_vars)
+                self.generic_visit(node)
+
+            visit_AsyncWith = visit_With
+
+            def visit_comprehension(self, node: ast.comprehension) -> None:
+                bind(node.target)
+                self.generic_visit(node)
+
+            def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+                if node.name:
+                    defined.add(node.name)
+                self.generic_visit(node)
+
+            def visit_Global(self, node: ast.Global) -> None:
+                defined.update(node.names)
+
+            def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+                defined.update(node.names)
+
+            def visit_MatchAs(self, node) -> None:
+                if node.name:
+                    defined.add(node.name)
+                self.generic_visit(node)
+
+            def visit_MatchStar(self, node) -> None:
+                if node.name:
+                    defined.add(node.name)
+                self.generic_visit(node)
+
+            def visit_MatchMapping(self, node) -> None:
+                if node.rest:
+                    defined.add(node.rest)
                 self.generic_visit(node)
 
         class UseCollector(ast.NodeVisitor):

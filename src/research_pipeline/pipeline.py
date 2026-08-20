@@ -43,6 +43,21 @@ class CsvFirstResearchPipeline:
         self._gnn_retriever: GraphRAGRetriever | None = None
         self._gnn_predictor: GNNQueryPredictor | None = None
         self.validator = ActiveValidator()
+        self._signatures: dict[str, dict] | None = None
+
+    def load_signatures(self, path: str | Path = "outputs/signatures.json") -> int:
+        """Attach API signatures for the prompt builder.
+
+        Grounding gives the model correct API names but no argument constraints,
+        which is why compilation improves while execution does not. Signatures
+        are the missing half. Produced by benchmark/extract_signatures.py.
+        """
+        p = Path(path)
+        if not p.exists():
+            self._signatures = {}
+            return 0
+        self._signatures = json.loads(p.read_text(encoding="utf-8"))
+        return len(self._signatures)
 
     def step1_data_scrape(self) -> StepReport:
         details = {
@@ -610,8 +625,7 @@ class CsvFirstResearchPipeline:
             return 0.0
         return (new_value - baseline) / baseline
 
-    @staticmethod
-    def _build_ollama_prompt(query: str, nodes: list[Node]) -> str:
+    def _build_ollama_prompt(self, query: str, nodes: list[Node]) -> str:
         import re as _re
         lines = [
             "You are a PyTorch 2.x coding assistant.",
@@ -645,6 +659,13 @@ class CsvFirstResearchPipeline:
             label = node.label.replace('API_', '').replace('_', ' ').title() if node.label else ''
             idx += 1
             entry = f"  {idx}. {name} [{label}]{url_hint}"
+
+            # A name alone tells the model what to call, not how to call it.
+            sig = (self._signatures or {}).get(name, {})
+            if sig.get("signature"):
+                entry += f"\n       signature: {sig['signature']}"
+            if sig.get("summary"):
+                entry += f"\n       {sig['summary']}"
             
             if node.label and node.label.startswith("API_"):
                 api_lines.append(entry)
@@ -661,6 +682,10 @@ class CsvFirstResearchPipeline:
             lines.extend(concept_lines)
             lines.append("")
             
+        if any((self._signatures or {}).get(n.name.strip()) for n in nodes[:5]):
+            lines.append("Signatures above are from the installed PyTorch. Match argument "
+                         "names, order and types exactly; do not invent parameters.")
+            lines.append("")
         lines.append("Write complete working Python code. Include all necessary imports.")
         lines.append("Use ```python code blocks for your code.")
         return "\n".join(lines)
