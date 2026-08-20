@@ -77,7 +77,9 @@ class GraphRAGRetriever:
         self.text_embeddings = None
         self.query_encoder = query_encoder
         if text_embeddings is not None and text_node_ids is not None and query_encoder is not None:
-            self.text_embeddings = torch.nn.functional.normalize(text_embeddings, p=2, dim=1)
+            # Some encoders return fp16 on MPS; normalise dtype so mv() agrees.
+            self.text_embeddings = torch.nn.functional.normalize(
+                text_embeddings.to(torch.float32), p=2, dim=1)
             self.text_id_to_index = {nid: i for i, nid in enumerate(text_node_ids)}
             self.text_node_ids = text_node_ids
 
@@ -87,7 +89,7 @@ class GraphRAGRetriever:
             return None
         q = self.query_encoder.encode([query], convert_to_tensor=True,
                                       normalize_embeddings=True)
-        return torch.mv(self.text_embeddings, q[0].cpu().float())
+        return torch.mv(self.text_embeddings, q[0].detach().cpu().to(torch.float32))
 
     # ------------------------------------------------------------------ #
     #  PUBLIC API                                                         #
