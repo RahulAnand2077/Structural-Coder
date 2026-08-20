@@ -132,6 +132,41 @@ class GNNQueryPredictor:
         
         print(f"  ✅ Loaded {total} node embeddings across {len(self.type_embeddings)} types")
 
+    def _name_idf(self, graph) -> dict[str, float]:
+        """Inverse document frequency of each subword token across node names.
+
+        Built once per graph and cached. Normalised to a 0-1 range so the boost
+        stays on the same scale as the legacy flat +2.0 and does not swamp the
+        decoder score.
+        """
+        cached = getattr(self, "_idf_cache", None)
+        if cached is not None:
+            return cached
+
+        import math
+        from collections import Counter
+
+        from src.retrievers import tokenize
+
+        df: Counter = Counter()
+        n_docs = 0
+        if graph is not None:
+            for node in graph.nodes.values():
+                if not node.name.strip():
+                    continue
+                n_docs += 1
+                df.update(set(tokenize(node.name)))
+
+        if not n_docs:
+            self._idf_cache: dict[str, float] = {}
+            return self._idf_cache
+
+        max_idf = math.log(1.0 + n_docs)
+        self._idf_cache = {
+            t: math.log(1.0 + n_docs / (1 + f)) / max_idf for t, f in df.items()
+        }
+        return self._idf_cache
+
     def _hash_text(self, text: str) -> torch.Tensor:
         """Hash text to feature vector — same method used during GNN training."""
         vec = torch.zeros(self.in_channels, dtype=torch.float32)
@@ -170,6 +205,7 @@ class GNNQueryPredictor:
         top_k: int = 10,
         target_types: Optional[list[str]] = None,
         graph: Optional[object] = None,
+        lexical_mode: str = "legacy",
     ) -> PredictedPath:
         """Predict which API nodes are most relevant to the query.
         
@@ -182,17 +218,33 @@ class GNNQueryPredictor:
             top_k: Number of nodes to return
             target_types: Node types to score against. Default = all callable types
             graph: Optional CsvGraph for lexical boosting against node names
+            lexical_mode: "legacy" (flat +2.0 per whole-token overlap) or "idf"
+                (subword-aware tokens, weighted by inverse document frequency).
+
+        Note on "legacy": it splits only on "." and "_", so `GradScaler` stays a
+        single token and the query "grad scaler" -> {grad, scaler} never matches
+        it. It is also unweighted, so common tokens ("torch", "model", "data")
+        boost every node equally — the cause of `gradient checkpointing` ->
+        `set_gradient_divide_factor` and `export to onnx` ->
+        `export_memory_timeline`. "idf" fixes both. Default stays "legacy" so
+        previously reported numbers are reproducible.
         """
         if target_types is None:
             target_types = ["API_Class", "API_Function", "API_Method", "API_Endpoint", "CodeSnippet"]
-        
+
         # Project query → 256-D using trained weights
         query_vec = self._project_query(query)
-        
-        # Extract query tokens for lexical boosting
-        query_tokens = set(query.lower().replace(".", " ").replace("_", " ").split())
-        query_tokens -= {"a", "an", "the", "for", "with", "and", "or", "to", "in", "of", "is"}
-        
+
+        use_idf = lexical_mode == "idf"
+        if use_idf:
+            from src.retrievers import tokenize
+
+            idf = self._name_idf(graph)
+            query_tokens = set(tokenize(query))
+        else:
+            query_tokens = set(query.lower().replace(".", " ").replace("_", " ").split())
+            query_tokens -= {"a", "an", "the", "for", "with", "and", "or", "to", "in", "of", "is"}
+
         all_scored: list[tuple[int, float]] = []
         
         for target_type in target_types:
@@ -221,11 +273,22 @@ class GNNQueryPredictor:
                 # Lexical boost: if node name matches query tokens, boost heavily
                 if graph and nid in graph.nodes:
                     node = graph.nodes[nid]
-                    name_tokens = set(node.name.lower().replace(".", " ").replace("_", " ").split())
-                    overlap = query_tokens & name_tokens
-                    if overlap:
-                        score += len(overlap) * 2.0  # Strong lexical boost
-                    
+                    if use_idf:
+                        from src.retrievers import tokenize
+
+                        name_tokens = set(tokenize(node.name))
+                        overlap = query_tokens & name_tokens
+                        if overlap:
+                            # Weight each match by how rare the token is across
+                            # node names, so "gradient" or "torch" cannot
+                            # outrank a genuine match on a distinctive term.
+                            score += 2.0 * sum(idf.get(t, 0.0) for t in overlap)
+                    else:
+                        name_tokens = set(node.name.lower().replace(".", " ").replace("_", " ").split())
+                        overlap = query_tokens & name_tokens
+                        if overlap:
+                            score += len(overlap) * 2.0  # Strong lexical boost
+
                     # Bonus for callable API types
                     if node.label in ("API_Class", "API_Function", "API_Method"):
                         score += 0.5

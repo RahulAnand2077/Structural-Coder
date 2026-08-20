@@ -74,23 +74,34 @@ def main() -> None:
     print(SEPARATOR)
 
     # ── Save outputs ─────────────────────────────────────────────────
-    # Strip verbose answers for JSON
+    out_json = Path(args.output_json)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+
+    # Raw JSONL keeps the generated code and prompts. Without it no run is
+    # auditable after the fact and every metric change costs another full
+    # LLM re-run; the summary JSON below stays slim for reading.
+    raw_path = out_json.with_suffix(".raw.jsonl")
+    with raw_path.open("w", encoding="utf-8") as fh:
+        for r in results:
+            for key in ("system_a", "system_b"):
+                if key in r:
+                    fh.write(json.dumps(r[key]) + "\n")
+
     save_results = []
     for r in results:
         sr = {"query": r["query"], "winner": r["winner"]}
         for key in ("system_a", "system_b"):
-            sr[key] = {k: v for k, v in r[key].items() if k != "answer"}
+            sr[key] = {k: v for k, v in r[key].items() if k not in ("answer", "prompt")}
         save_results.append(sr)
 
-    out_json = Path(args.output_json)
-    out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(save_results, indent=2))
 
     out_md = Path(args.output_report)
     out_md.write_text(_markdown_report(results, args.model, avg, wins_a, wins_b, ties))
 
     print(f"\n  Saved: {out_json}")
-    print(f"  Saved: {out_md}\n")
+    print(f"  Saved: {out_md}")
+    print(f"  Saved: {raw_path} (generated code, for offline re-scoring)\n")
 
 
 def _markdown_report(results, model, avg, wins_a, wins_b, ties) -> str:

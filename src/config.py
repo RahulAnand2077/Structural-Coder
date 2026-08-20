@@ -29,3 +29,18 @@ EPOCHS: int = 20
 TARGET_HARDWARE: str = "H100"
 RETRIEVAL_WEIGHT: float = 0.4
 GENERATION_WEIGHT: float = 0.6
+
+# ─── Generation determinism ───────────────────────────────────────────
+# call_ollama() passes these to the Ollama /api/generate `options` block.
+# Before this existed no options were sent at all, so every published run
+# used Ollama's default temperature with a random seed and was unseeded.
+TEMPERATURE: float = 0.8
+SEEDS: tuple[int, ...] = (1, 2, 3, 4, 5)
+
+# ─── Benchmark systems ────────────────────────────────────────────────
+# Registered retrieval strategies compared in the ablation (src/retrievers.py).
+SYSTEMS: tuple[str, ...] = ("A_standalone", "B_gnn", "C_lexical", "D_random", "E_bm25")
+
+# ─── BM25 baseline (System E) ─────────────────────────────────────────
+BM25_K1: float = 1.5
+BM25_B: float = 0.75

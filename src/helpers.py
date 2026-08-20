@@ -18,9 +18,9 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from src.config import MODEL_NAME
+from src.config import MODEL_NAME, TEMPERATURE
 from src.graph_loader import CsvGraph, Edge, Node
-from src.validator import ActiveValidator
+from src.validator import ActiveValidator, query_expects_gpu
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -108,9 +108,25 @@ class GraphRetriever:
 #  OLLAMA CALLER
 # ─────────────────────────────────────────────────────────────────────
 
-def call_ollama(prompt: str, model: str = MODEL_NAME) -> tuple[str, str]:
-    """Send a prompt to local Ollama server, return (text, source)."""
-    payload = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
+def call_ollama(
+    prompt: str,
+    model: str = MODEL_NAME,
+    seed: Optional[int] = None,
+    temperature: float = TEMPERATURE,
+) -> tuple[str, str]:
+    """Send a prompt to local Ollama server, return (text, source).
+
+    `seed` makes generation reproducible: the same (model, prompt, seed,
+    temperature) returns byte-identical text. Previously no `options` block was
+    sent at all, so every run used Ollama's default temperature and a random
+    seed — results were not reproducible.
+    """
+    options: Dict[str, object] = {"temperature": temperature}
+    if seed is not None:
+        options["seed"] = seed
+    payload = json.dumps(
+        {"model": model, "prompt": prompt, "stream": False, "options": options}
+    ).encode("utf-8")
     req = urllib.request.Request(
         url="http://127.0.0.1:11434/api/generate",
         data=payload,
@@ -208,20 +224,42 @@ def grounding_score(answer: str, nodes: list[Node], query: str = "") -> float:
     return hits / len(api_nodes)
 
 
-def validity_score(answer: str, target_hardware: str = "H100") -> float:
-    """Run C0-C5 checks and return fraction passed."""
-    validator = ActiveValidator()
-    code = _extract_code(answer)
-    if not code.strip():
+def validity_score(answer: str, target_hardware: str = "H100", query: str = "") -> float:
+    """Run C0-C5 checks and return fraction passed.
+
+    Scores only `report.scored_checks` — C3 is an environment probe
+    (`find_spec("torch")`), constant-true wherever the benchmark runs, and used
+    to hand every system a free 1/5 of this score.
+
+    Passing `query` derives C2's `expects_gpu` from the query rather than from
+    the global TARGET_HARDWARE, so correct CPU-only answers are not failed.
+    """
+    report = validate_answer(answer, target_hardware=target_hardware, query=query)
+    if report is None:
         return 0.0
-    report = validator.validate(code, target_hardware=target_hardware)
+    checks = report.scored_checks
     score = 0.0
-    for c in report.checks:
+    for c in checks:
         if c.status == "pass":
             score += 1.0
         elif c.status == "skipped":
             score += 0.5
-    return score / max(1, len(report.checks))
+    return score / max(1, len(checks))
+
+
+def validate_answer(answer: str, target_hardware: str = "H100", query: str = ""):
+    """Extract code from `answer` and return its ValidationReport (None if empty).
+
+    Shared by validity_score() and src/metrics.py so the C5 subprocess probe —
+    the expensive part, ~2s — runs once per answer rather than once per metric.
+    """
+    code = _extract_code(answer)
+    if not code.strip():
+        return None
+    expects_gpu = query_expects_gpu(query) if query else None
+    return ActiveValidator().validate(
+        code, target_hardware=target_hardware, expects_gpu=expects_gpu
+    )
 
 
 def _extract_code(text: str) -> str:

@@ -19,11 +19,47 @@ class Check:
     passed: bool
     details: str
     status: str = "pass"
+    # Informational checks describe the *host environment*, not the generated
+    # code, so they must not contribute to a code-quality score. C3 is the only
+    # one: it is `find_spec("torch")`, which is constant-true wherever the
+    # benchmark can run at all, and previously handed every system a free point.
+    informational: bool = False
+
+
+# Query terms that make a GPU/CUDA code path the expected answer. Used to decide
+# C2 per query instead of forcing it globally from TARGET_HARDWARE.
+_GPU_QUERY_TERMS = (
+    "gpu", "cuda", "device", "h100", "a100", "distributed", "fsdp", "nccl",
+    "multi-gpu", "shard", "tensor parallel", "pipeline parallel", "amp",
+    "mixed precision", "flash attention", "memory", "stream",
+)
+
+
+def query_expects_gpu(query: str) -> bool:
+    """Does this query actually call for a GPU code path?
+
+    C2 used to derive this from the global TARGET_HARDWARE="H100", which made
+    `expects_gpu` unconditionally true and therefore *failed correct CPU-only
+    answers* — e.g. "pairwise cosine similarity without loops" needs no CUDA.
+    """
+    lowered = query.lower()
+    return any(term in lowered for term in _GPU_QUERY_TERMS)
 
 
 @dataclass
 class ValidationReport:
     checks: List[Check]
+
+    @property
+    def scored_checks(self) -> List[Check]:
+        """Checks that judge the generated code (excludes environment probes)."""
+        return [c for c in self.checks if not c.informational]
+
+    def check(self, level: str) -> Check | None:
+        for c in self.checks:
+            if c.level == level:
+                return c
+        return None
 
     @property
     def passed(self) -> bool:
@@ -50,12 +86,77 @@ class ActiveValidator:
         self.c5_mode = c5_mode if c5_mode in allowed else "auto"
         self.c5_timeout_sec = max(10, int(c5_timeout_sec))
 
-    def validate(self, code: str, target_hardware: str = "H100") -> ValidationReport:
+    def validate(
+        self,
+        code: str,
+        target_hardware: str = "H100",
+        expects_gpu: bool | None = None,
+    ) -> ValidationReport:
+        """Run C0-C5 over `code`.
+
+        `expects_gpu` overrides the TARGET_HARDWARE-derived default for C2.
+        Callers that know the query should pass `query_expects_gpu(query)` so a
+        correct CPU-only answer is not marked invalid.
+        """
         checks: List[Check] = []
         checks.append(self._c0(code))
-        checks.extend(self._c1_c3(code, target_hardware))
+        checks.extend(self._c1_c3(code, target_hardware, expects_gpu))
+        checks.append(self._exec(code))
         checks.append(self._c5(code))
         return ValidationReport(checks)
+
+    def _exec(self, code: str) -> Check:
+        """EXEC: does the generated code actually run?
+
+        C5 cannot answer this: it short-circuits to `pass` whenever the code
+        makes no `torch.compile` claim, so it reports success for code it never
+        executed — which would make "execution accuracy" a vacuous 100% for
+        every system. This check always runs the code.
+
+        `pass`    interpreter exited 0 with no traceback
+        `fail`    non-zero exit, or an exception escaped
+        `skipped` exceeded the timeout — a long training loop is not a
+                  correctness failure, but it is not evidence of one either
+
+        Scope: "executes without raising", NOT "produces correct output". State
+        it that way in the paper. Note this runs model-generated code in a
+        subprocess on the host; it is sandboxed only by a timeout and a scratch
+        working directory.
+        """
+        if importlib.util.find_spec("torch") is None:
+            return Check("EXEC", False, "torch unavailable in probe runtime", status="fail")
+
+        harness = (
+            code
+            + "\n\n"
+            + "if __name__ == '__main__':\n"
+            + "    for _entry in ('run_once', 'main'):\n"
+            + "        _fn = globals().get(_entry)\n"
+            + "        if callable(_fn):\n"
+            + "            _fn()\n"
+            + "            break\n"
+        )
+        with tempfile.TemporaryDirectory() as workdir:
+            path = os.path.join(workdir, "exec_probe.py")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(harness)
+            try:
+                proc = subprocess.run(
+                    [sys.executable, path],
+                    capture_output=True,
+                    text=True,
+                    timeout=self.c5_timeout_sec,
+                    cwd=workdir,
+                )
+            except subprocess.TimeoutExpired:
+                return Check("EXEC", False, "Execution timed out", status="skipped")
+
+        if proc.returncode == 0:
+            return Check("EXEC", True, "Executed without error", status="pass")
+
+        stderr = (proc.stderr or "").strip().splitlines()
+        reason = stderr[-1][:200] if stderr else f"exit code {proc.returncode}"
+        return Check("EXEC", False, f"Execution failed: {reason}", status="fail")
 
     def self_heal_once(self, code: str, report: ValidationReport) -> str:
         return self.apply_targeted_fixes(code, report)
@@ -139,11 +240,21 @@ class ActiveValidator:
 
         return Check("C0", True, "Static checks passed")
 
-    def _c1_c3(self, code: str, target_hardware: str) -> List[Check]:
+    def _c1_c3(
+        self,
+        code: str,
+        target_hardware: str,
+        expects_gpu: bool | None = None,
+    ) -> List[Check]:
         lowered = code.lower()
         c1_ok = "cuda" not in lowered or "if torch.cuda.is_available()" in lowered
         c1 = Check("C1", c1_ok, "CPU fallback guarded" if c1_ok else "CUDA used without guarded fallback", status="pass" if c1_ok else "fail")
-        expects_gpu = target_hardware.lower().startswith("h") or "gpu" in target_hardware.lower() or "cuda" in target_hardware.lower()
+        if expects_gpu is None:
+            expects_gpu = (
+                target_hardware.lower().startswith("h")
+                or "gpu" in target_hardware.lower()
+                or "cuda" in target_hardware.lower()
+            )
         gpu_used = self._detect_cuda_path(code)
         c2_ok = (gpu_used if expects_gpu else True)
         c2 = Check(
@@ -156,7 +267,15 @@ class ActiveValidator:
         )
 
         torch_ok = importlib.util.find_spec("torch") is not None
-        c3 = Check("C3", torch_ok, "Torch available in runtime" if torch_ok else "Torch not installed in runtime", status="pass" if torch_ok else "fail")
+        # Informational: probes the host, not the generated code. Excluded from
+        # scoring via ValidationReport.scored_checks.
+        c3 = Check(
+            "C3",
+            torch_ok,
+            "Torch available in runtime" if torch_ok else "Torch not installed in runtime",
+            status="pass" if torch_ok else "fail",
+            informational=True,
+        )
         return [c1, c2, c3]
 
     def _c5(self, code: str) -> Check:
