@@ -51,17 +51,43 @@ class GraphRAGRetriever:
     W_NAME_HIT = 2.0
     W_URL_HIT = 2.0
 
+    # Weight on semantic similarity between the query and node text, when a text
+    # channel is supplied. Zero disables it, restoring lexical-only behaviour.
+    W_TEXT = 4.0
+    # Semantic anchors added alongside the lexical ones in phase 1.
+    SEMANTIC_SEEDS = 4
+
     def __init__(
         self,
         graph: CsvGraph,
         node_ids: list[int],
         embeddings: torch.Tensor,
+        text_embeddings: torch.Tensor | None = None,
+        text_node_ids: list[int] | None = None,
+        query_encoder=None,
     ) -> None:
         self.graph = graph
         self.node_ids = node_ids
         # L2-normalize vectors for dot-product = cosine similarity
         self.embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=1)
         self.id_to_index = {nid: i for i, nid in enumerate(node_ids)}
+
+        # Optional semantic channel. The GNN vectors encode graph position, so a
+        # query cannot be compared against them; these encode node *text* and can.
+        self.text_embeddings = None
+        self.query_encoder = query_encoder
+        if text_embeddings is not None and text_node_ids is not None and query_encoder is not None:
+            self.text_embeddings = torch.nn.functional.normalize(text_embeddings, p=2, dim=1)
+            self.text_id_to_index = {nid: i for i, nid in enumerate(text_node_ids)}
+            self.text_node_ids = text_node_ids
+
+    def _text_scores(self, query: str) -> torch.Tensor | None:
+        """Cosine similarity between the encoded query and every node's text."""
+        if self.text_embeddings is None:
+            return None
+        q = self.query_encoder.encode([query], convert_to_tensor=True,
+                                      normalize_embeddings=True)
+        return torch.mv(self.text_embeddings, q[0].cpu().float())
 
     # ------------------------------------------------------------------ #
     #  PUBLIC API                                                         #
@@ -74,6 +100,16 @@ class GraphRAGRetriever:
         # Topological embeddings do NOT contain English, they map Graph coordinates! 
         # We must use strict Lexical matching to find the initial entry points into the graph space.
         global_seeds = self._global_lexical_search(query_tokens, seed_k)
+
+        # Semantic anchors: nodes whose text is close to the query even when they
+        # share no tokens with it. This is what lexical anchoring cannot reach.
+        text_scores = self._text_scores(query)
+        if text_scores is not None:
+            k = min(self.SEMANTIC_SEEDS, text_scores.numel())
+            for idx in torch.topk(text_scores, k=k).indices.tolist():
+                nid = self.text_node_ids[idx]
+                if nid not in global_seeds:
+                    global_seeds.append(nid)
         
         # Determine aggregate Topological Neighborhood Score
         # Average the vectors of the Anchor nodes to pull the structural center of the query
@@ -130,7 +166,7 @@ class GraphRAGRetriever:
 
         # --- Phase 3: Hybrid rank + select ---
         # Ranks all context combining Text Matches + Structural Proximity
-        ranked = self._hybrid_rank(query_tokens, collected_nids, gnn_scores)
+        ranked = self._hybrid_rank(query_tokens, collected_nids, gnn_scores, text_scores)
         selected_ids = [nid for nid, _ in ranked[:max(1, top_k)]]
         selected_nodes = [self.graph.nodes[nid] for nid in selected_ids if nid in self.graph.nodes]
 
@@ -158,7 +194,8 @@ class GraphRAGRetriever:
     #  HYBRID RANKING                                                     #
     # ------------------------------------------------------------------ #
 
-    def _hybrid_rank(self, query_tokens: set[str], node_ids: set[int], gnn_scores: torch.Tensor) -> list[tuple[int, float]]:
+    def _hybrid_rank(self, query_tokens: set[str], node_ids: set[int], gnn_scores: torch.Tensor,
+                     text_scores: torch.Tensor | None = None) -> list[tuple[int, float]]:
         ranked: list[tuple[int, float]] = []
         for nid in node_ids:
             if nid not in self.graph.nodes:
@@ -174,6 +211,8 @@ class GraphRAGRetriever:
 
             # Topological Score bounds topological neighborhood clusters efficiently
             score = 1.0 * gnn_val + lexical + 0.05 * min(20.0, degree)
+            if text_scores is not None and nid in self.text_id_to_index:
+                score += self.W_TEXT * float(text_scores[self.text_id_to_index[nid]])
             # Strongly prefer callable APIs (Class/Function/Method) over doc endpoints
             lbl = (node.label or "").lower()
             if lbl in ("api_class", "api_function", "api_method"):

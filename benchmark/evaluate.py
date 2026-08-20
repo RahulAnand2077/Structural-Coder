@@ -178,6 +178,8 @@ def main() -> None:
     p.add_argument("--nodes", default="data/nodes.csv")
     p.add_argument("--edges", default="data/edges.csv")
     p.add_argument("--embedding-cache", default="outputs/gnn_embeddings.jsonl")
+    p.add_argument("--text-embeddings", default="", help="node text embeddings (.pt) enabling the semantic channel")
+    p.add_argument("--w-text", type=float, default=4.0)
     p.add_argument("--queries-file", default="benchmark/queries/queries_50.json")
     p.add_argument("--ground-truth", default="benchmark/queries/ground_truth.json")
     p.add_argument("--model", default="llama3.1:8b")
@@ -212,6 +214,21 @@ def main() -> None:
     )
     rep = pipeline.step3_gnn_training()
     print(f"  {rep.details}")
+    if args.text_embeddings:
+        import torch
+        from sentence_transformers import SentenceTransformer
+        from src.graph_rag.retriever import GraphRAGRetriever
+        te = torch.load(ROOT / args.text_embeddings, weights_only=False)
+        GraphRAGRetriever.W_TEXT = args.w_text
+        base = pipeline._gnn_retriever
+        pipeline._gnn_retriever = GraphRAGRetriever(
+            graph=pipeline.graph, node_ids=base.node_ids, embeddings=base.embeddings,
+            text_embeddings=te["embeddings"], text_node_ids=te["node_ids"],
+            query_encoder=SentenceTransformer(te["model"],
+                device="mps" if torch.backends.mps.is_available() else "cpu"),
+        )
+        print(f"  semantic channel enabled: {te['model']} w_text={args.w_text}")
+
     lexical = GraphRetriever(pipeline.graph)
     all_names = [display_name(n) for n in pipeline.graph.nodes.values()]
     all_names = [n for n in all_names if n]
